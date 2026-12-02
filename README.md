@@ -2,8 +2,8 @@
 
 Use Antigravity (Gemini) models in [Pi](https://github.com/earendil-works/pi) on your Google AI subscription, through the official `agy acp` server.
 
-> [!WARNING]
-> **This can get your account suspended.** Google's FAQ says that wrapping `agy` inside third-party coding agents is not supported on consumer plans. Since November 2026, users of ACP clients (including T3 Code) report `403 TOS_VIOLATION` suspensions. A suspension blocks Antigravity on the account everywhere, and Google allows one appeal. Use an account that you can afford to lose. Use at your own risk.
+> [!NOTE]
+> Google's Antigravity terms (clause 6, updated December 1, 2026) permit the unmodified agy harness in third-party UIs through ACP. pi-agy-acp uses only that. See [Terms of service](#terms-of-service).
 
 ## Install
 
@@ -13,7 +13,9 @@ agy                                   # sign in once with Google
 pi --model antigravity/gemini-4-neon
 ```
 
-Needs Node 22.19+, the `agy` CLI, and an interactive Pi session. Print and RPC mode are not supported.
+Needs Node 22.19+, the [`agy` CLI](https://antigravity.google/), and an interactive Pi session. Print and RPC mode are not supported.
+
+On Ubuntu 23.10+ and with a Nix-built agy, agy's sandbox needs a one-time fix. Pi tells you when; see [Sandbox](#sandbox).
 
 ## Features
 
@@ -27,7 +29,8 @@ Needs Node 22.19+, the `agy` CLI, and an interactive Pi session. Print and RPC m
 - **agy commands:** `/agy <command> [args]`, for example `/agy goal …`. `/compact` runs agy's own compaction, and Pi shows agy's summary as a collapsed compaction entry.
 - **Background work:** when agy continues by itself, Pi shows the result as a message.
 - **Pi's tools:** Gemini can call Pi's tools and your extensions' tools, for example `questionnaire`, `web_search`, MCP tools, or an `agent` tool. See [Pi's tools](#pis-tools).
-- **agy subagents:** agy's own subagents and swarm members show as read-only `agy-<role>` rows in the agent list. Subagents that agy stopped (killed) are not in the list. Enter on a row opens the subagent's transcript in a Rex floating pane that follows new steps (`q` closes it); outside Rex, it opens in Pi. `/agy-subagents` lists all of them, also the stopped ones.
+- **agy subagents:** each subagent that agy starts shows as a card in the transcript, with its role, state, and last step. The card updates while the subagent works. Ctrl+O expands it to the subagent's recent steps and last reply; in fullscreen mode, a click expands one card. A line above the editor lists the subagents that work now. `/agy-subagents` opens a full transcript viewer. These are display only: no model sees them. See also [Optional integrations](#optional-integrations).
+- **Diffs:** after a turn in which agy changed files, a card lists the files with their added and removed lines. Ctrl+O (or a click in fullscreen mode) shows the diffs. Like Pi's own `edit` tool, the diff is display only: no model sees it.
 - **Instructions:** agy reads the project's `AGENTS.md` and `GEMINI.md` itself. It does not read Pi's global `~/.pi/agent/AGENTS.md`. agy's global rules are in `~/.gemini/AGENTS.md` (or `~/.gemini/GEMINI.md`, or `~/.gemini/config/rules/`). To use one file for both: `ln -s ~/.pi/agent/AGENTS.md ~/.gemini/AGENTS.md`.
 - **Tool status:** the `agy: <tool>` line below the editor shows the agy tool that runs now. It clears when the tool ends.
 - **Status:** `/antigravity-status` shows sign-in, tier, quota, session, mode, sandbox, automatic turns, and subagents.
@@ -124,7 +127,7 @@ A project can have its own `.pi/pi-agy-acp.json`. pi-agy-acp reads it only when 
 Paths can start with `~/` or be relative to the project. A project config cannot turn the sandbox on or off. Example for a project whose worktrees are in `~/.local/share/worktrees/<project>`:
 
 ```json
-{ "additionalDirectories": ["~/.local/share/worktrees/kojama"] }
+{ "additionalDirectories": ["~/.local/share/worktrees/my-project"] }
 ```
 
 ## How it works
@@ -137,32 +140,40 @@ Turns that you did not type, such as a child's result, use a budget (2 per typed
 
 agy uses its own file and shell tools and its own system prompt. Pi's system prompt and Pi's tool hooks for those tools do not apply. Pi's other tools do apply (see [Pi's tools](#pis-tools)). agy reads `AGENTS.md`, `GEMINI.md`, and its own skills.
 
-## Compared with T3 Code
+## Terms of service
 
-[T3 Code](https://github.com/pingdotgg/t3code) is a popular ACP client for agy. pi-agy-acp does nothing toward agy or Google that T3 Code does not also do, with one exception: the quota (see below). The table lists each thing that Pi sends to agy or starts. It was checked against T3 Code's source in November 2026.
+On December 1, 2026, Google rewrote clause 6 of the [Antigravity terms](https://antigravity.google/terms/). It permits the unmodified Antigravity harness in third-party UIs through supported interfaces, such as the Agent Client Protocol (ACP). A violation now suspends only Antigravity access, with an appeal, and not the Google account. Rody Davis (Google) [listed four rules](https://x.com/rodydavis/status/2127794616963580208):
 
-| pi-agy-acp | T3 Code |
+| Rule | pi-agy-acp |
 |---|---|
-| Starts `agy acp` | Same, with its own profile flags |
-| `initialize`: can read files; no file writes, no terminal | Same capabilities |
-| `session/new` with the cwd, one MCP server (a stdio bridge to Pi's tools), and a short `systemPrompt.append` | Same: its `t3-code` MCP server and a system prompt append |
-| `session/resume`, `session/close` | Same, and also `session/load`, `fork`, and `list` |
-| `additionalDirectories` on new and resume; a change restarts agy between turns | Same: tracked folders and worktrees, sent on new, resume, load, and fork |
-| `set_config_option`: `mode=auto` (or `accept-edits` without agy's sandbox), `model`, `thought_level` at each turn | Same |
-| `session/prompt` with text, images, and files; a prompt during a turn as a steer | Same, also audio and PDF links |
-| `session/cancel` on Escape, and when agy calls a Pi tool (Pi runs the tool, and the result is the next prompt) | Same on Escape, then `session/close`; its MCP tools answer in the same turn |
-| A scratch session in a temp folder to read the model list | Same (`t3-antigravity-setup-*`) |
-| Earlier Pi messages as text in a new session, after you confirm | Same "context handoff", with no question |
-| Approves its own MCP tools, shows a dialog for all else | Approves its own MCP tools; in full access, approves all |
-| Reads agy's subagent records and transcripts on disk (read-only) | Same, also agy's SQLite files, and deletes old session files |
-| A child's result starts a turn (at most 2 per message that you type) | Same, and also "continue" after errors and after a limit reset, with no fixed limit |
-| agy's own background output is only shown | Same |
-| `/compact` and `/agy <command>` send slash text as a prompt | Same |
-| **Quota: runs `agy -p "/usage"`** | **Reads agy's OAuth token and calls Google's quota API (`cloudcode-pa…/v1internal`) with an Antigravity user agent** |
+| Do not modify the harness or binary | Starts your installed, unmodified `agy acp` |
+| Use only ACP or headless `agy -p` | Uses ACP. The quota line runs `agy -p "/usage"` |
+| Do not use internal APIs | Never reads agy's credentials and never calls Google's APIs. agy runs its own agent loop; Pi is the UI |
+| Do not pool accounts | Uses the one account that agy is signed in to |
 
-The quota is the one difference. Pi runs agy's own CLI command, which you can also type yourself. Pi does not read agy's credentials and does not call Google's APIs. T3 Code's method reads more.
+pi-agy-acp also does not use agy as a raw model: agy keeps its own tools, system prompt, and context. Pi's tools reach agy as an MCP server, which ACP supports.
 
-T3 Code also does things that Pi does not do: its own sign-in flow, a `zed` client name for old agy versions, a download and update of agy, and extra agy prompts in hidden sessions (for example, for commit messages).
+Risk: Google decides what is permitted, and its systems can make mistakes. Read the terms yourself. [docs/compliance.md](docs/compliance.md) lists everything that Pi sends to agy, and compares it with T3 Code.
+
+## Platforms
+
+| Platform | State |
+|---|---|
+| Linux | Tested (Ubuntu, agy 1.5) |
+| macOS | Not tested. CI runs the tests |
+| Windows | Not tested. CI runs the tests. agy's sandbox needs Windows 11 24H2 or later |
+
+## Optional integrations
+
+pi-agy-acp works alone. When these are present, it also uses them. They are not public yet; the hooks are plain Pi events, so another extension can use them too:
+
+- **agent-bridge** (a Pi extension for child agents, events `agent-bridge:external` and `agent-bridge:child-cwd`): agy's subagents also show as read-only `agy-<role>` rows in its agent list (Enter opens the transcript), and a child agent's folder joins agy's workspace.
+- **Rex** (a terminal workspace): the subagent transcript viewer opens in a floating pane that follows new steps.
+
+## Other options
+
+- [`pi-antigravity-acp-provider`](https://www.npmjs.com/package/pi-antigravity-acp-provider) and [`@thoth-agents/pi-antigravity-bridge`](https://www.npmjs.com/package/@thoth-agents/pi-antigravity-bridge): other ACP bridges for Pi.
+- Pi's own Google AI Ultra provider ([earendil-works/pi#12614](https://github.com/earendil-works/pi/pull/12614)), when it ships: it calls Google's API directly, with Pi's tools and loop, and needs a Google AI Ultra plan.
 
 ## Settings
 
