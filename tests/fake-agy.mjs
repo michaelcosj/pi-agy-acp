@@ -6,6 +6,7 @@
 //   "wake"        → end_turn at once, then an update 200 ms later with no prompt open
 //   anything else → echoes the prompt text
 // FAKE_AGY_AUTH=0 makes session/new fail with -32000.
+// FAKE_AGY_NO_AUTO=1: no OS sandbox, so no auto mode (as agy without its sandbox).
 import readline from "node:readline";
 import { spawn } from "node:child_process";
 
@@ -68,6 +69,10 @@ const sessionResult = (sessionId) => ({
     { id: "model", name: "Model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
     { id: "thought_level", name: "Thinking Level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
   ],
+  modes: {
+    currentModeId: "default",
+    availableModes: ["default", "accept-edits", ...(process.env.FAKE_AGY_NO_AUTO === "1" ? [] : ["auto"]), "plan"].map((id) => ({ id, name: id })),
+  },
   _meta: { antigravity: { tier: { name: "Google AI Pro" } } },
 });
 
@@ -100,7 +105,8 @@ rl.on("line", async (line) => {
       return send({ id: m.id, result: {} });
     case "session/set_config_option":
       if (p.configId === "mode") process.stderr.write(`mode ${p.value}\n`);
-      if (p.configId === "mode" && process.env.FAKE_AGY_NO_AUTO === "1") return send({ id: m.id, error: { code: -32602, message: "auto not available" } });
+      if (p.configId === "mode" && p.value === "auto" && process.env.FAKE_AGY_NO_AUTO === "1")
+        return send({ id: m.id, error: { code: -32602, message: "Auto mode is not available: it needs the OS terminal sandbox and may not be rolled out to you yet" } });
       return send({ id: m.id, result: {} });
     case "session/cancel":
       cancelled.add(p.sessionId);

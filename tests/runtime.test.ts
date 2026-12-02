@@ -13,16 +13,16 @@ after(() => {
   for (const r of live) r.stop();
 });
 
-function setup(opts: { select?: string; confirm?: boolean; hasUI?: boolean; auth?: boolean; env?: Record<string, string> } = {}) {
+function setup(opts: { select?: string | ((title: string, options: string[]) => string | undefined); confirm?: boolean; hasUI?: boolean; auth?: boolean; env?: Record<string, string> } = {}) {
   const runtime = new Runtime(() => ({ command: process.execPath, args: [FAKE], env: { ...(opts.auth === false ? { FAKE_AGY_AUTH: "0" } : {}), ...opts.env } as Record<string, string> }));
   const calls = { select: [] as string[], confirm: 0, sent: [] as any[], entries: [] as any[], name: undefined as string | undefined, status: [] as (string | undefined)[] };
   const ctx: UiLike = {
     hasUI: opts.hasUI ?? true,
     cwd: process.cwd(),
     ui: {
-      select: async (title) => {
+      select: async (title, options) => {
         calls.select.push(title);
-        return opts.select;
+        return typeof opts.select === "function" ? opts.select(title, options) : opts.select;
       },
       confirm: async () => {
         calls.confirm++;
@@ -33,8 +33,9 @@ function setup(opts: { select?: string; confirm?: boolean; hasUI?: boolean; auth
     },
   };
   runtime.ctx = ctx;
-  // Tests do not read the user's pi-agy-acp.json: no sandbox.
-  runtime.sandbox = { mode: "off", readOnly: [], readWrite: [] };
+  // Tests do not read the user's pi-agy-acp.json: agy's sandbox is on.
+  runtime.sandbox = "on";
+  runtime.diagnose = () => ({ cause: "test cause", fix: ["test fix"] });
   // ... nor the user's MCP config files.
   const none = path.join(process.cwd(), "tests", ".no-such-dir");
   runtime.mcpPaths = () => ({ agyServers: path.join(none, "a.json"), agySettings: path.join(none, "s.json"), agyToolCache: none, piConfigs: [] });
@@ -209,15 +210,45 @@ test("system prompt append is sent on session/new", async () => {
   runtime.stop();
 });
 
-test("auto only: a session that cannot switch to auto does not run", async () => {
-  const { runtime } = setup({ env: { FAKE_AGY_NO_AUTO: "1" } });
+test("no sandbox: you stop, and the turn fails with the cause", async () => {
+  const { runtime, calls } = setup({ env: { FAKE_AGY_NO_AUTO: "1" }, select: "Stop" });
   runtime.gate.arm("hello");
   const { result } = await run(runtime, [user("hello")]);
   assert.equal(result.stopReason, "error");
-  assert.match(result.errorMessage!, /would not switch to auto/);
+  assert.match(result.errorMessage!, /sandbox is not available\. test cause/);
+  assert.equal(calls.select.length, 1);
+  runtime.stop();
 });
 
-test("auto only: the session is set to auto", async () => {
+test("no sandbox: continue once uses accept-edits and asks only once", async () => {
+  const { runtime, calls } = setup({ env: { FAKE_AGY_NO_AUTO: "1" }, select: (_t, o) => o.find((x) => x.startsWith("Continue")) });
+  runtime.gate.arm("hello");
+  const msgs: any[] = [user("hello", 1)];
+  const first = await run(runtime, msgs);
+  assert.equal(first.result.stopReason, "stop");
+  assert.equal(runtime.mode, "accept-edits");
+  assert.equal(runtime.autoOffered, false);
+  assert.match(runtime.sandboxStatus(), /not available: test cause/);
+  msgs.push(first.result, user("hello again", 2));
+  runtime.gate.arm("hello again");
+  const second = await run(runtime, msgs);
+  assert.equal(second.result.stopReason, "stop");
+  assert.equal(calls.select.length, 1);
+  runtime.stop();
+});
+
+test("sandbox off: accept-edits with no question", async () => {
+  const { runtime, calls } = setup({ env: { FAKE_AGY_NO_AUTO: "1" } });
+  runtime.sandbox = "off";
+  runtime.gate.arm("hello");
+  const { result } = await run(runtime, [user("hello")]);
+  assert.equal(result.stopReason, "stop");
+  assert.equal(runtime.mode, "accept-edits");
+  assert.equal(calls.select.length, 0);
+  runtime.stop();
+});
+
+test("sandbox on: the session is set to auto", async () => {
   const { runtime } = setup();
   runtime.gate.arm("hello");
   await run(runtime, [user("hello")]);

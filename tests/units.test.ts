@@ -276,7 +276,6 @@ test("project config: read only when Pi trusts the project", async () => {
   const os = await import("node:os");
   const path = await import("node:path");
   const { Runtime } = await import("../src/runtime.ts");
-  const { projectSandbox } = await import("../src/sandbox.ts");
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ag-proj-"));
   fs.mkdirSync(path.join(proj, ".pi"));
   const file = path.join(proj, ".pi", "pi-agy-acp.json");
@@ -286,7 +285,6 @@ test("project config: read only when Pi trusts the project", async () => {
   assert.ok(!r.dirs.list(proj).includes(wt));
   r.projectTrusted = true;
   assert.ok(r.dirs.list(proj).includes(wt));
-  assert.deepEqual(projectSandbox(file, proj, "/home/u"), { readOnly: ["/home/u/.config/gh"], readWrite: [] });
   fs.rmSync(proj, { recursive: true, force: true });
 });
 
@@ -338,49 +336,77 @@ test("prices: Pi's registry first, then the pi.dev list (saved for a day)", asyn
   assert.equal(urls.length, 3);
 });
 
-test("sandbox: config and bwrap arguments", async () => {
-  const { bwrapArgs, sandboxConfig } = await import("../src/sandbox.ts");
+test("sandbox: setting, auto offered, old keys, Nix rules", async () => {
+  const { autoOffered, nixRulesMissing, oldSandboxKeys, saveSandboxOff, sandboxSetting } = await import("../src/sandbox.ts");
   const fs = await import("node:fs");
   const os = await import("node:os");
   const path = await import("node:path");
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pi-ag-sb-")), "c.json");
-  assert.equal(sandboxConfig({}, file).mode, "off");
-  assert.equal(sandboxConfig({ PI_ANTIGRAVITY_SANDBOX: "bwrap" }, file).mode, "bwrap");
-  fs.writeFileSync(file, JSON.stringify({ sandbox: "bwrap", sandboxReadOnly: ["~/.vite-plus"], sandboxReadWrite: ["/data"] }));
-  const cfg = sandboxConfig({}, file, "/home/u");
-  assert.deepEqual(cfg, { mode: "bwrap", readOnly: ["/home/u/.vite-plus"], readWrite: ["/data"] });
-  assert.equal(sandboxConfig({ PI_ANTIGRAVITY_SANDBOX: "off" }, file).mode, "off");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ag-sb-"));
+  const file = path.join(dir, "c.json");
+  assert.equal(sandboxSetting({}, file), "on");
+  assert.equal(sandboxSetting({ PI_ANTIGRAVITY_SANDBOX: "off" }, file), "off");
+  fs.writeFileSync(file, JSON.stringify({ additionalDirectories: ["/x"], sandbox: "bwrap", sandboxReadOnly: ["~/a"] }));
+  // "bwrap" from an old config is not "off": agy's sandbox stays on.
+  assert.equal(sandboxSetting({}, file), "on");
+  assert.deepEqual(oldSandboxKeys(file), ['sandbox: "bwrap"', "sandboxReadOnly"]);
+  saveSandboxOff(file);
+  assert.equal(sandboxSetting({}, file), "off");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).additionalDirectories, ["/x"]);
+  assert.equal(sandboxSetting({ PI_ANTIGRAVITY_SANDBOX: "on" }, file), "on");
 
-  const a = bwrapArgs({
-    home: "/home/u",
-    uid: 1000,
-    workspace: ["/home/u/p", "/home/u/wt/a", "/home/u/p/.git"],
-    readOnly: ["/home/u/.nix-profile", "/home/u/p"],
-    readWrite: ["/home/u/.gemini"],
-    settingsFile: "/run/x/settings.json",
-    busSocket: "/run/x/bus",
-    rootLinks: { "/bin": "usr/bin", "/lib64": "usr/lib64" },
-    unsetEnv: ["OPENAI_API_KEY"],
-    command: ["/nix/store/x/bin/agy", "acp"],
+  assert.equal(autoOffered({ modes: { availableModes: [{ id: "default" }, { id: "auto" }] } }), true);
+  assert.equal(autoOffered({ modes: { availableModes: [{ id: "default" }, { id: "accept-edits" }] } }), false);
+  assert.equal(autoOffered({ configOptions: [{ id: "mode", options: [{ value: "plan" }] }] }), false);
+  assert.equal(autoOffered({}), undefined);
+
+  const settings = path.join(dir, "s.json");
+  assert.deepEqual(nixRulesMissing("/usr/bin/agy", settings, "/home/u"), []);
+  assert.deepEqual(nixRulesMissing("/nix/store/abc-antigravity-cli-1.5.13/bin/agy", settings, "/home/u"), [
+    "read_file(/nix/store)",
+    "read_file(/home/u/.nix-profile)",
+    "read_file(/home/u/.local/state/nix/profiles)",
+  ]);
+  // Rules in agy's CLI settings do not count: over ACP, agy's sandbox ignores them.
+  fs.writeFileSync(settings, JSON.stringify({ permissions: { allow: ["read_file(/nix/store)"] } }));
+  assert.equal(nixRulesMissing("/nix/store/abc-antigravity-cli-1.5.13/bin/agy", settings, "/home/u").length, 3);
+  fs.writeFileSync(settings, JSON.stringify({ userSettings: { globalPermissionGrants: { allow: ["read_file(/nix/store)"] } } }));
+  assert.deepEqual(nixRulesMissing("/nix/store/abc-antigravity-cli-1.5.13/bin/agy", settings, "/home/u"), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("sandbox: cause and fix", async () => {
+  const { agyLogReason, apparmorProfile, diagnoseSandbox } = await import("../src/sandbox.ts");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const logs = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ag-log-"));
+  fs.writeFileSync(path.join(logs, "cli-1.log"), "W1202 store.go:31] Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1)\nI manager.go: auto mode is unavailable\n");
+  assert.match(agyLogReason(logs)!, /^AppArmor restricts/);
+  assert.equal(agyLogReason(path.join(logs, "none")), undefined);
+
+  const agy = "/nix/store/cv8k21ns2qq67vx29s67fxzjd20zqnnx-antigravity-cli-1.5.13/bin/agy";
+  assert.match(apparmorProfile(agy), /profile agy \/nix\/store\/\*-antigravity-cli-\*\/bin\/agy flags=\(unconfined\)/);
+  assert.match(apparmorProfile("/usr/bin/agy"), /profile agy \/usr\/bin\/agy /);
+
+  const probe = (files: Record<string, string>, over: object = {}) => ({
+    platform: "linux" as NodeJS.Platform,
+    read: (f: string) => files[f],
+    exists: (f: string) => f in files,
+    logDir: path.join(logs, "none"),
+    ...over,
   });
-  const s = a.join(" ");
-  // home is empty; only the listed folders come back.
-  assert.ok(s.includes("--tmpfs /home/u"));
-  assert.ok(s.indexOf("--tmpfs /home/u") < s.indexOf("--bind /home/u/p /home/u/p"));
-  // the cwd is read-write even if also listed read-only, and must exist.
-  assert.ok(s.includes("--bind /home/u/p /home/u/p") && !s.includes("--ro-bind-try /home/u/p /home/u/p"));
-  // parents before children: the git dir comes after its project.
-  assert.ok(s.indexOf("--bind /home/u/p /home/u/p") < s.indexOf("--bind-try /home/u/p/.git"));
-  assert.ok(s.includes("--symlink usr/bin /bin") && s.includes("--ro-bind-try /sbin /sbin"));
-  assert.ok(s.includes("--ro-bind /run/x/settings.json /home/u/.gemini/antigravity-cli/settings.json"));
-  assert.ok(s.indexOf("--bind-try /home/u/.gemini") < s.indexOf("/home/u/.gemini/antigravity-cli/settings.json"));
-  assert.ok(s.includes("--ro-bind /run/x/bus /run/user/1000/bus"));
-  assert.ok(s.includes("--unsetenv OPENAI_API_KEY") && s.includes("--unsetenv SSH_AUTH_SOCK"));
-  assert.ok(s.includes("--chdir /home/u/p"));
-  assert.deepEqual(a.slice(-3), ["--", "/nix/store/x/bin/agy", "acp"]);
-  // no D-Bus proxy: the host bus is not passed in.
-  const b = bwrapArgs({ home: "/h", uid: 1, workspace: ["/w"], readOnly: [], readWrite: [], rootLinks: {}, unsetEnv: [], command: ["agy"] });
-  assert.ok(b.join(" ").includes("--unsetenv DBUS_SESSION_BUS_ADDRESS"));
+  const apparmor = diagnoseSandbox(probe({ "/proc/sys/kernel/apparmor_restrict_unprivileged_userns": "1\n" }, { agyPath: agy }));
+  assert.match(apparmor.cause, /AppArmor/);
+  assert.ok(apparmor.fix.some((l) => l.includes("apparmor_parser -r /etc/apparmor.d/agy")));
+  assert.ok(apparmor.fix.some((l) => l.includes("apparmor_restrict_unprivileged_userns=0")));
+  // agy's own reason wins over Pi's checks.
+  assert.match(diagnoseSandbox(probe({}, { logDir: logs })).cause, /^AppArmor restricts/);
+  assert.match(diagnoseSandbox(probe({ "/proc/sys/user/max_user_namespaces": "0" })).cause, /max_user_namespaces/);
+  assert.match(diagnoseSandbox(probe({ "/proc/sys/kernel/unprivileged_userns_clone": "0" })).cause, /unprivileged_userns_clone/);
+  assert.match(diagnoseSandbox(probe({ "/.dockerenv": "" })).cause, /container/);
+  assert.match(diagnoseSandbox(probe({}, { platform: "win32", windowsBuild: 22631 })).cause, /24H2/);
+  assert.match(diagnoseSandbox(probe({}, { platform: "darwin" })).cause, /not rolled out|does not offer/);
+  fs.rmSync(logs, { recursive: true, force: true });
 });
 
 test("mcp-config: duplicate servers, agy's rules, agy's MCP calls", async () => {

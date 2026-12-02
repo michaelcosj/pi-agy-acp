@@ -1,6 +1,7 @@
 // The live state of pi-antigravity in one Pi process: the agy process, the
 // ACP session bound to the Pi session, the gate, and the UI context.
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { AgyProcess, isAuthRequired } from "./acp/agent.ts";
 import type { ConfigOption, NewSessionResult, PermissionRequest, PermissionResponse, SessionNotification } from "./acp/types.ts";
@@ -15,12 +16,10 @@ import { log } from "./log.ts";
 import { catalogFromSession, type CatalogEntry } from "./models.ts";
 import { type Subagent, SubagentWatcher } from "./subagents.ts";
 import { Prices } from "./prices.ts";
-import { projectSandbox, type SandboxConfig, sandboxConfig, sandboxLaunch, stopSandbox, type Workspace } from "./sandbox.ts";
+import { autoOffered, diagnoseSandbox, hostProbe, NO_SANDBOX_MODE, resolveCommand, SANDBOX_MODE, saveSandboxOff, type SandboxDiagnosis, type SandboxSetting, sandboxSetting } from "./sandbox.ts";
 import { Translator } from "./translate.ts";
 
 export const SESSION_ENTRY = "antigravity-session";
-/** agy runs only in auto mode in Pi. */
-export const MODE = "auto";
 export const WAKE_MESSAGE = "antigravity-wake";
 const IDLE_STOP_MS = 15 * 60_000;
 const WAKE_SETTLE_MS = 1_500;
@@ -86,12 +85,18 @@ export class Runtime {
    *  (start or restart), so its tool list, and so its prompt cache, stays the
    *  same during one agy process. */
   piTools: (() => PiToolDef[]) | undefined;
-  /** Runs agy in bubblewrap when on (PI_ANTIGRAVITY_SANDBOX=bwrap). */
-  sandbox: SandboxConfig = sandboxConfig();
-  /** The workspace that the running agy was started for (sandbox mounts). */
-  private launchedFor: string | undefined;
-  /** A folder for scratch sessions that agy can see (in the sandbox too). */
-  private scratch: string | undefined;
+  /** agy's terminal sandbox: "on" uses auto mode when agy offers it; "off" never does. */
+  sandbox: SandboxSetting = sandboxSetting();
+  /** agy offers auto mode (its sandbox works); undefined until a session says. */
+  autoOffered: boolean | undefined;
+  /** You chose to continue without the sandbox (until Pi restarts). */
+  noSandboxOk = false;
+  /** Why the sandbox is not available, after the first check. */
+  sandboxDiagnosis: SandboxDiagnosis | undefined;
+  /** Finds the cause when the sandbox is not available (tests replace it). */
+  diagnose = (): SandboxDiagnosis => diagnoseSandbox(hostProbe(resolveCommand(this.launch().command)));
+  /** One dialog at a time. */
+  private asking: Promise<void> | undefined;
   /** API-equivalent prices, for the cost that Pi counts. */
   prices = new Prices();
   /** Extra workspace folders: child agents' folders and folders that you allowed. */
@@ -126,12 +131,6 @@ export class Runtime {
     return this.agy?.alive ? this.agy : undefined;
   }
 
-  /** The workspace for a new agy process: the bound session's, else Pi's cwd. */
-  private workspace(): Workspace {
-    const cwd = this.binding?.cwd ?? this.ctx?.cwd ?? process.cwd();
-    return { cwd, dirs: this.dirs.list(cwd) };
-  }
-
   async ensure(): Promise<AgyProcess> {
     this.touch();
     if (this.agy?.alive) return this.agy;
@@ -144,19 +143,7 @@ export class Runtime {
 
   private async spawnAgy(): Promise<AgyProcess> {
     const l = this.launch();
-    let { command, args } = l;
-    if (this.sandbox.mode === "bwrap") {
-      const ws = this.workspace();
-      const proj = this.projectTrusted ? projectSandbox(projectConfigPath(ws.cwd), ws.cwd) : { readOnly: [], readWrite: [] };
-      const cfg = { ...this.sandbox, readOnly: [...this.sandbox.readOnly, ...proj.readOnly], readWrite: [...this.sandbox.readWrite, ...proj.readWrite] };
-      const s = await sandboxLaunch(ws, cfg, command, args);
-      ({ command, args } = s);
-      this.scratch = s.scratch;
-      this.launchedFor = [ws.cwd, ...ws.dirs].join("\n");
-    } else {
-      this.scratch = undefined;
-      this.launchedFor = undefined;
-    }
+    const { command, args } = l;
     return AgyProcess.start(
       { command, args, env: { ...l.env, ...this.extraEnv } },
       {
@@ -182,7 +169,6 @@ export class Runtime {
   }
 
   stop() {
-    stopSandbox();
     clearTimeout(this.idleTimer);
     this.subagents.stop();
     this.unsubscribe?.();
@@ -208,11 +194,6 @@ export class Runtime {
     // restarts agy and resumes the session, as T3 Code does. Between turns only.
     if (this.binding?.cwd === cwd && this.unsubscribe && dirsKey !== this.sentDirs && !this.activePrompt) {
       log({ event: "dirs_restart", count: additionalDirectories.length });
-      this.restartAgy();
-    }
-    // In the sandbox, agy sees only the folders that it was started with.
-    if (this.agy?.alive && this.launchedFor !== undefined && this.launchedFor !== [cwd, ...additionalDirectories].join("\n") && !this.activePrompt) {
-      log({ event: "sandbox_restart" });
       this.restartAgy();
     }
     const agy = await this.ensure();
@@ -252,15 +233,78 @@ export class Runtime {
     return { agy, sessionId, fresh };
   }
 
-  /** Auto only, set at the start of each turn. A session that cannot switch to auto does not run.
-   *  No request when agy is already in auto mode. */
+  /** The mode that Pi wants now: auto (agy's sandbox) unless the sandbox is off or not available. */
+  wantedMode(): string {
+    return this.sandbox === "off" || this.autoOffered === false ? NO_SANDBOX_MODE : SANDBOX_MODE;
+  }
+
+  /** "on", "off (your setting)", or "off (not available: …)", for /antigravity-status. */
+  sandboxStatus(): string {
+    if (this.sandbox === "off") return `off (your setting) · mode ${NO_SANDBOX_MODE}`;
+    if (this.autoOffered === false) return `OFF, not available: ${this.sandboxDiagnosis?.cause ?? "unknown cause"} · mode ${NO_SANDBOX_MODE}`;
+    if (this.mode === SANDBOX_MODE) return `on (agy auto mode)`;
+    return "on, when a session starts";
+  }
+
+  /**
+   * Sets the mode at the start of each turn: auto when agy's sandbox works.
+   * When it does not, you choose once to continue without it (accept-edits:
+   * agy asks before each command) or to stop. No request when agy is already
+   * in that mode.
+   */
   private async setMode(sessionId: string) {
-    try {
-      await this.setOption(sessionId, "mode", MODE);
-    } catch (e) {
-      throw new Error(`agy would not switch to ${MODE} mode: ${(e as Error).message}`);
+    if (this.wantedMode() === SANDBOX_MODE) {
+      try {
+        await this.setOption(sessionId, "mode", SANDBOX_MODE);
+        this.mode = SANDBOX_MODE;
+        return;
+      } catch (e) {
+        // agy: "Auto mode is not available: it needs the OS terminal sandbox …"
+        log({ event: "auto_refused", error: String((e as Error).message).slice(0, 200) });
+        this.autoOffered = false;
+      }
     }
-    this.mode = MODE;
+    if (this.sandbox === "on") await this.confirmNoSandbox();
+    try {
+      await this.setOption(sessionId, "mode", NO_SANDBOX_MODE);
+    } catch (e) {
+      throw new Error(`agy would not switch to ${NO_SANDBOX_MODE} mode: ${(e as Error).message}`);
+    }
+    this.mode = NO_SANDBOX_MODE;
+  }
+
+  /** Asks once whether to continue without agy's sandbox. Throws when you stop, or when there is no UI. */
+  private async confirmNoSandbox() {
+    if (this.noSandboxOk || this.sandbox === "off") return;
+    if (this.asking) return this.asking;
+    this.asking = (async () => {
+      const d = (this.sandboxDiagnosis ??= this.diagnose());
+      log({ event: "sandbox_unavailable", cause: d.cause.slice(0, 200) });
+      const text = `agy's sandbox is not available.\nCause: ${d.cause}\nWithout it, agy runs commands on your system with no sandbox. It asks before each command.\n\nFix:\n${d.fix.join("\n")}`;
+      const ctx = this.ctx;
+      if (!ctx?.hasUI) throw new Error(`${text}\n\nOr set "sandbox": "off" in ~/.pi/agent/pi-agy-acp.json to use agy without it.`);
+      const once = "Continue without sandbox (until Pi restarts)";
+      const always = "Always continue without sandbox (sets \"sandbox\": \"off\")";
+      const stop = "Stop";
+      ctx.ui.notify(text, "warning");
+      const choice = await ctx.ui.select("agy's sandbox is not available. Continue without it?", [once, always, stop]);
+      if (choice === always) {
+        try {
+          saveSandboxOff();
+        } catch (e) {
+          ctx.ui.notify(`Could not save "sandbox": "off": ${(e as Error).message}`, "error");
+        }
+        this.sandbox = "off";
+      } else if (choice === once) {
+        this.noSandboxOk = true;
+      } else {
+        throw new Error(`Stopped: agy's sandbox is not available. ${d.cause}`);
+      }
+      log({ event: "sandbox_choice", choice: choice === always ? "always" : "once" });
+    })().finally(() => {
+      this.asking = undefined;
+    });
+    return this.asking;
   }
 
   /** Stops the agy process but keeps the binding, so the next turn resumes the session. */
@@ -336,8 +380,7 @@ export class Runtime {
   /** A scratch session to read the catalog and check sign-in. */
   async probe(): Promise<{ catalog: CatalogEntry[]; tier?: string } | undefined> {
     const agy = await this.ensure();
-    // In the sandbox, the host /tmp is not visible; use the scratch folder.
-    const dir = await fs.mkdtemp(path.join(this.scratch ?? (await import("node:os")).tmpdir(), "pi-antigravity-"));
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-antigravity-"));
     try {
       const r = await agy.newSession(dir);
       this.absorb(r, { modeAndOptionsOnly: true });
@@ -353,6 +396,8 @@ export class Runtime {
 
   private absorb(r: Partial<NewSessionResult>, _opts: { modeAndOptionsOnly?: boolean } = {}) {
     if (r.configOptions) this.configOptions = r.configOptions;
+    const offered = autoOffered(r);
+    if (offered !== undefined) this.autoOffered = offered;
     const tier = r._meta?.antigravity?.tier?.name;
     if (tier) this.tier = tier;
   }
@@ -456,15 +501,16 @@ export class Runtime {
     this.touch();
   }
 
-  /** Auto mode only; an agy subagent call starts the subagent watch. */
+  /** Pi's mode only; an agy subagent call starts the subagent watch. */
   private police(n: SessionNotification) {
     const u = n.update as any;
-    if (u.sessionUpdate === "current_mode_update" && u.currentModeId !== MODE) {
+    const want = this.wantedMode();
+    if (u.sessionUpdate === "current_mode_update" && u.currentModeId !== want) {
       log({ event: "mode_changed", to: u.currentModeId });
-      // Pi sets auto again at the start of the next turn (setMode), as each turn's config.
+      // Pi sets its mode again at the start of the next turn (setMode), as each turn's config.
       this.applied.delete("mode");
       this.mode = u.currentModeId;
-      this.ctx?.ui.notify(`Antigravity left ${MODE} mode (${u.currentModeId}). Pi sets ${MODE} again at the next turn.`, "warning");
+      this.ctx?.ui.notify(`Antigravity left ${want} mode (${u.currentModeId}). Pi sets ${want} again at the next turn.`, "warning");
       return;
     }
     if ((u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") && isSubagentTool(u)) this.subagents.kick();

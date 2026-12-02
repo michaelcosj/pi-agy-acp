@@ -8,8 +8,9 @@ import { BANNED } from "./ban.ts";
 import { type McpServerHandle, startMcpServer } from "./mcp.ts";
 import { readUsage, usageLines } from "./usage.ts";
 import { registerSubagentView } from "./subagent-view.ts";
-import { addChildDir, type Binding, launchFromEnv, MODE, Runtime, SESSION_ENTRY, STEER_PREFIX } from "./runtime.ts";
-import { DIRS_ENTRY } from "./dirs.ts";
+import { addChildDir, type Binding, launchFromEnv, Runtime, SESSION_ENTRY, STEER_PREFIX } from "./runtime.ts";
+import { configPath, DIRS_ENTRY, projectConfigPath } from "./dirs.ts";
+import { nixRulesMissing, oldSandboxKeys, resolveCommand, sharedConfigPath } from "./sandbox.ts";
 import { registerRenderers, STEER_MESSAGE } from "./render.ts";
 
 export default function antigravityExtension(pi: ExtensionAPI): void {
@@ -69,9 +70,34 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
   // agy's own subagents: read-only rows in agent-bridge's list, and a viewer.
   offs.push(registerSubagentView(pi, runtime));
 
+  // One-time notices about the sandbox setup.
+  let sandboxNoticesShown = false;
+  function sandboxNotices(ctx: ExtensionContext) {
+    if (sandboxNoticesShown) return;
+    sandboxNoticesShown = true;
+    const files = [configPath(), ...(runtime.projectTrusted ? [projectConfigPath(ctx.cwd)] : [])];
+    const old = files.flatMap((f) => oldSandboxKeys(f).map((k) => `${k} in ${f}`));
+    if (old.length) {
+      ctx.ui.notify(
+        `pi-agy-acp no longer has its own bubblewrap sandbox; it uses agy's terminal sandbox. These settings do nothing now:\n${old.join("\n")}\nFor extra folders in agy's sandbox, add read_file(/path) or write_file(/path) to userSettings.globalPermissionGrants.allow in ${sharedConfigPath()}.`,
+        "warning",
+      );
+    }
+    if (runtime.sandbox === "on") {
+      const missing = nixRulesMissing(resolveCommand(launchFromEnv().command));
+      if (missing.length) {
+        ctx.ui.notify(
+          `agy is a Nix build. agy's sandbox does not mount /nix/store, so sandboxed commands fail ("connecting to sandbox server"). Add these to userSettings.globalPermissionGrants.allow in ${sharedConfigPath()}, then restart Pi:\n${missing.map((r) => `  "${r}"`).join(",\n")}`,
+          "warning",
+        );
+      }
+    }
+  }
+
   pi.on("session_start", async (_e, ctx) => {
     restore(ctx);
     ensureAgyConfig(ctx);
+    sandboxNotices(ctx);
     // Pi's tools for agy, over an in-process MCP server.
     if (process.env.PI_ANTIGRAVITY_PI_TOOLS !== "0" && process.env.PI_ANTIGRAVITY_AGENT_TOOL !== "0") {
       mcp = await startMcpServer().catch(() => undefined);
@@ -92,7 +118,7 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     const input = (event.input ?? {}) as Record<string, unknown>;
     if (event.toolName === "agent" && input.action === "start") {
       const model = typeof input.model === "string" ? input.model : "";
-      if (!model.includes("/")) return { block: true, reason: "start needs model (provider/model, for example claude-code/claude-opus-5-5)" };
+      if (!model.includes("/")) return { block: true, reason: "start needs model as provider/model (a model that is not antigravity/*)" };
       if (model.startsWith(`${PROVIDER_ID}/`)) return { block: true, reason: "children may not run on antigravity/* models; use another provider" };
     }
   });
@@ -204,7 +230,8 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
         const lines = [
           ...(runtime.banned ? [BANNED] : []),
           `agy ${agy.version ?? "?"}: ${probe ? "signed in" : "NOT signed in (run agy)"}${runtime.tier ? ` · ${runtime.tier}` : ""}`,
-          `Session: ${runtime.binding?.sessionId ?? "none yet"} · mode: ${MODE} (fixed)`,
+          `Session: ${runtime.binding?.sessionId ?? "none yet"} · mode: ${runtime.mode ?? runtime.wantedMode()}`,
+          `Sandbox: ${runtime.sandboxStatus()}`,
           `Extra folders: ${runtime.dirs.list(runtime.binding?.cwd ?? ctx.cwd).join(", ") || "none"}`,
           "Quota:",
           ...usage,

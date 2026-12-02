@@ -1,333 +1,235 @@
-// Runs agy inside bubblewrap (bwrap), so agy and every command that it runs
-// see only what they need:
-// - read-only: /usr, /etc, /nix, /sys, your PATH folders under $HOME, git
-//   config, and folders that you list in the config;
-// - read-write: the workspace (cwd and extra folders, and their git common
-//   dirs for worktrees), ~/.gemini, and agy's config and cache folders;
-// - not there: the rest of $HOME (~/.ssh, ~/.pi/agent/auth.json, other
-//   projects), /tmp of the host, and other runtime sockets.
-// The network is shared, so agy's own TLS traffic to Google does not change.
-// agy keeps its sign-in in the desktop keyring, so a filtered D-Bus proxy
-// (xdg-dbus-proxy) lets it talk only to org.freedesktop.secrets.
-// agy's own terminal sandbox ("exebox") cannot start on a Nix-built agy
-// without /nix, and bwrap already contains every agy process, so inside
-// bwrap agy gets a copy of its settings with enableTerminalSandbox: false.
-// The host agy and its settings do not change.
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+// agy's own terminal sandbox. pi-agy-acp has no sandbox of its own.
+//
+// agy offers its `auto` mode only when its OS sandbox works (Linux
+// namespaces, macOS sandbox-exec, Windows 11 24H2+). In auto mode, agy's
+// shell commands run in the sandbox. Without the sandbox, Pi uses
+// `accept-edits`: agy edits workspace files and asks before each command.
+//
+// When the sandbox is not available, Pi says why (agy's own log line, or
+// checks of the host) and how to fix it, and you choose to continue without
+// it or to stop. `"sandbox": "off"` in ~/.pi/agent/pi-agy-acp.json turns this
+// off: no auto mode and no question.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { configPath, expandPath } from "./dirs.ts";
-import { log } from "./log.ts";
-import { BRIDGE } from "./mcp.ts";
+import { configPath } from "./dirs.ts";
 
-export interface SandboxConfig {
-  mode: "off" | "bwrap";
-  /** Extra read-only folders, for example ~/.vite-plus. */
-  readOnly: string[];
-  /** Extra read-write folders. */
-  readWrite: string[];
+export type SandboxSetting = "on" | "off";
+/** The mode with the sandbox, and the mode without it. */
+export const SANDBOX_MODE = "auto";
+export const NO_SANDBOX_MODE = "accept-edits";
+
+/** `sandbox` from PI_ANTIGRAVITY_SANDBOX or the config file. On by default. */
+export function sandboxSetting(env: Record<string, string | undefined> = process.env, file = configPath(env)): SandboxSetting {
+  const raw = (env.PI_ANTIGRAVITY_SANDBOX ?? readJson(file)?.sandbox ?? "on").toString().trim().toLowerCase();
+  return raw === "off" || raw === "false" || raw === "0" ? "off" : "on";
 }
 
-export interface Workspace {
-  cwd: string;
-  dirs: string[];
+/** Writes `"sandbox": "off"` to the config file, and keeps its other keys. */
+export function saveSandboxOff(file = configPath()) {
+  const data = readJson(file) ?? {};
+  data.sandbox = "off";
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
-const SECRETS_BUS = "org.freedesktop.secrets";
-/** Env vars that agy does not need and that may hold keys. */
-const SECRET_ENV = /(API_?KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i;
-
-const inside = (p: string, dir: string) => p === dir || p.startsWith(`${dir}/`);
-
-/** Folders in $HOME that are never mounted whole: they hold keys or other data. */
-const PRIVATE = new Set([".pi", ".ssh", ".gnupg", ".local", ".config", ".cache", ".aws", ".kube", ".docker", ".password-store", ".mozilla", ".gemini"]);
+/** Keys of the removed bwrap sandbox that a config file still has. */
+export function oldSandboxKeys(file: string): string[] {
+  const data = readJson(file);
+  if (!data) return [];
+  const keys = ["sandboxReadOnly", "sandboxReadWrite"].filter((k) => k in data);
+  if (data.sandbox === "bwrap") keys.unshift('sandbox: "bwrap"');
+  return keys;
+}
 
 /**
- * Read-only mounts for paths in $HOME. A symlink becomes a symlink in the
- * sandbox, and its target is mounted. For a PATH folder, the install folders
- * of its links (for example ~/.vite-plus for ~/.vite-plus/bin/node) are mounted too.
+ * True when agy offers auto mode in this session, false when it does not,
+ * undefined when the session result does not say (then Pi tries auto).
  */
-export function homeMounts(paths: string[], home: string, pathDirs: Set<string>): { binds: string[]; links: [string, string][] } {
-  const binds = new Set<string>();
-  const links = new Map<string, string>();
-  // A tool install folder (~/.vite-plus) is mounted whole, since the tool
-  // needs its other files. A private folder or a git repo (~/.dotfiles) is
-  // not: only the folder of the linked file.
-  const installRoot = (t: string) => {
-    const top = path.join(home, path.relative(home, t).split("/")[0]);
-    return PRIVATE.has(path.basename(top)) || fs.existsSync(path.join(top, ".git")) ? path.dirname(t) : top;
-  };
-  const plan = (p: string, depth = 0) => {
-    if (depth > 8 || !inside(p, home) || p === home) return;
-    // A path through a symlink (~/.nix-profile/bin): plan the symlink itself.
-    const parts = path.relative(home, p).split("/");
-    for (let i = 1; i < parts.length; i++) {
-      const prefix = path.join(home, ...parts.slice(0, i));
-      try {
-        if (fs.lstatSync(prefix).isSymbolicLink()) return plan(prefix, depth + 1);
-      } catch {
-        return;
-      }
-    }
-    let st: fs.Stats;
-    try {
-      st = fs.lstatSync(p);
-    } catch {
-      return;
-    }
-    if (st.isSymbolicLink()) {
-      // Follow one link at a time, so each link in a chain is recreated
-      // (~/.nix-profile → ~/.local/state/nix/profiles/profile → profile-N-link → /nix/store/…).
-      const target = fs.readlinkSync(p);
-      links.set(p, target);
-      plan(path.resolve(path.dirname(p), target), depth + 1);
-      return;
-    }
-    binds.add(p);
-    if (!pathDirs.has(p) || !st.isDirectory()) return;
-    for (const name of fs.readdirSync(p)) {
-      const entry = path.join(p, name);
-      try {
-        if (!fs.lstatSync(entry).isSymbolicLink()) continue;
-        const real = fs.realpathSync(entry);
-        if (inside(real, home) && !inside(real, p)) plan(installRoot(real), depth + 1);
-      } catch {}
-    }
-  };
-  for (const p of paths) plan(path.resolve(p));
-  return { binds: [...binds], links: [...links].map(([p, t]) => [t, p]) };
+export function autoOffered(r: { modes?: { availableModes?: { id: string }[] }; configOptions?: { id: string; options?: { value?: string }[] }[] }): boolean | undefined {
+  const modes = r.modes?.availableModes?.map((m) => m.id);
+  if (modes?.length) return modes.includes(SANDBOX_MODE);
+  const opt = r.configOptions?.find((o) => o.id === "mode");
+  if (opt?.options?.length) return opt.options.some((o) => o.value === SANDBOX_MODE);
+  return undefined;
 }
 
-/** The extra sandbox folders of a project config (no mode: a project cannot turn the sandbox off). */
-export function projectSandbox(file: string, base: string, home = os.homedir()): { readOnly: string[]; readWrite: string[] } {
-  let data: any = {};
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8")) ?? {};
-  } catch {}
-  const list = (x: unknown) => (Array.isArray(x) ? x.flatMap((d) => (typeof d === "string" ? (expandPath(d, home, base) ?? []) : [])) : []);
-  return { readOnly: list(data.sandboxReadOnly), readWrite: list(data.sandboxReadWrite) };
+// ---- why the sandbox is not available, and the fix ----
+
+export interface SandboxProbe {
+  platform: NodeJS.Platform;
+  /** Reads a file; undefined when it is not there. */
+  read(file: string): string | undefined;
+  exists(file: string): boolean;
+  /** agy's log folder. */
+  logDir: string;
+  /** The real path of the agy binary, when known. */
+  agyPath?: string;
+  /** Windows build number. */
+  windowsBuild?: number;
 }
 
-/** From PI_ANTIGRAVITY_SANDBOX (bwrap|off) and the pi-agy-acp config file. Off by default. */
-export function sandboxConfig(env: Record<string, string | undefined> = process.env, file = configPath(env), home = os.homedir()): SandboxConfig {
-  let data: any = {};
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8")) ?? {};
-  } catch {}
-  const raw = (env.PI_ANTIGRAVITY_SANDBOX ?? data.sandbox ?? "off").toString().trim().toLowerCase();
-  const list = (x: unknown) => (Array.isArray(x) ? x.flatMap((d) => (typeof d === "string" ? (expandPath(d, home) ?? []) : [])) : []);
+export function hostProbe(agyPath?: string): SandboxProbe {
   return {
-    mode: raw === "bwrap" ? "bwrap" : "off",
-    readOnly: list(data.sandboxReadOnly),
-    readWrite: list(data.sandboxReadWrite),
+    platform: process.platform,
+    read: (f) => {
+      try {
+        return fs.readFileSync(f, "utf8");
+      } catch {
+        return undefined;
+      }
+    },
+    exists: (f) => fs.existsSync(f),
+    logDir: path.join(os.homedir(), ".gemini", "antigravity-cli", "log"),
+    agyPath,
+    windowsBuild: process.platform === "win32" ? Number(os.release().split(".")[2]) || undefined : undefined,
   };
 }
 
-/** The folder of git's shared data for a worktree, when it is outside `dir`. */
-function gitCommonDir(dir: string): string | undefined {
+/** agy's own reason, from the newest "Terminal sandbox unavailable: …" line in its logs. */
+export function agyLogReason(logDir: string): string | undefined {
+  let files: { f: string; t: number }[] = [];
   try {
-    const out = execFileSync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] })
-      .toString()
-      .trim();
-    if (!out || !path.isAbsolute(out)) return undefined;
-    const rel = path.relative(dir, out);
-    return rel.startsWith("..") || path.isAbsolute(rel) ? out : undefined;
+    files = fs
+      .readdirSync(logDir)
+      .filter((n) => n.endsWith(".log"))
+      .map((n) => path.join(logDir, n))
+      .map((f) => ({ f, t: fs.statSync(f).mtimeMs }))
+      .sort((a, b) => b.t - a.t)
+      .slice(0, 5);
   } catch {
     return undefined;
   }
+  for (const { f } of files) {
+    let text = "";
+    try {
+      const fd = fs.openSync(f, "r");
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, 512 * 1024);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      fs.closeSync(fd);
+      text = buf.toString("utf8");
+    } catch {
+      continue;
+    }
+    const all = [...text.matchAll(/Terminal sandbox unavailable: ([^\n]+)/g)];
+    if (all.length) return all[all.length - 1][1].trim();
+  }
+  return undefined;
 }
 
-/** Absolute path of a command, with symlinks resolved. */
-export function resolveCommand(command: string, envPath = process.env.PATH ?? ""): string {
-  const candidates = command.includes("/") ? [command] : envPath.split(":").filter(Boolean).map((d) => path.join(d, command));
+export interface SandboxDiagnosis {
+  cause: string;
+  fix: string[];
+}
+
+const NIX_STORE = /^\/nix\/store\/[a-z0-9]{32}-([^/]+)\/(.+)$/;
+
+/** An AppArmor profile that lets agy create user namespaces. A Nix store path becomes a glob over versions. */
+export function apparmorProfile(agyPath: string): string {
+  const m = NIX_STORE.exec(agyPath);
+  const attach = m ? `/nix/store/*-${m[1].replace(/-\d[^/]*$/, "")}-*/${m[2]}` : agyPath;
+  return [
+    "abi <abi/4.0>,",
+    "include <tunables/global>",
+    "",
+    "# Lets agy create user namespaces for its terminal sandbox. It does not confine agy.",
+    `profile agy ${attach} flags=(unconfined) {`,
+    "  userns,",
+    "  include if exists <local/agy>",
+    "}",
+    "",
+  ].join("\n");
+}
+
+/** The probable cause and the fix. */
+export function diagnoseSandbox(p: SandboxProbe, logReason?: string): SandboxDiagnosis {
+  const reason = logReason ?? agyLogReason(p.logDir);
+  const sysctl = (name: string) => p.read(`/proc/sys/${name.replace(/\./g, "/")}`)?.trim();
+  if (p.platform === "linux") {
+    const apparmor = sysctl("kernel.apparmor_restrict_unprivileged_userns") === "1";
+    if (apparmor || /apparmor/i.test(reason ?? "")) {
+      const profile = p.agyPath ? apparmorProfile(p.agyPath) : undefined;
+      return {
+        cause: reason ?? "AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1).",
+        fix: [
+          ...(profile
+            ? [
+                "Allow user namespaces for agy only, with an AppArmor profile (recommended):",
+                "",
+                "sudo tee /etc/apparmor.d/agy >/dev/null <<'EOF'",
+                ...profile.trimEnd().split("\n"),
+                "EOF",
+                "sudo apparmor_parser -r /etc/apparmor.d/agy",
+                "",
+                "Or allow them for all programs:",
+              ]
+            : ["Allow an AppArmor profile for agy with `userns,` (see the README), or allow user namespaces for all programs:"]),
+          "sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0",
+          "(keep it after a reboot: put that line, without `sudo sysctl -w`, in /etc/sysctl.d/60-userns.conf)",
+          "",
+          "Then restart Pi.",
+        ],
+      };
+    }
+    if (sysctl("user.max_user_namespaces") === "0") {
+      return { cause: reason ?? "User namespaces are turned off (user.max_user_namespaces = 0).", fix: ["sudo sysctl -w user.max_user_namespaces=15000", "Then restart Pi."] };
+    }
+    if (sysctl("kernel.unprivileged_userns_clone") === "0") {
+      return { cause: reason ?? "Unprivileged user namespaces are turned off (kernel.unprivileged_userns_clone = 0).", fix: ["sudo sysctl -w kernel.unprivileged_userns_clone=1", "Then restart Pi."] };
+    }
+    if (p.exists("/.dockerenv") || p.exists("/run/.containerenv")) {
+      return {
+        cause: reason ?? "agy runs in a container that does not allow user namespaces.",
+        fix: ["Start the container with user namespaces allowed (for Docker: --security-opt seccomp=unconfined --security-opt apparmor=unconfined), or set \"sandbox\": \"off\"."],
+      };
+    }
+  }
+  if (p.platform === "win32" && p.windowsBuild !== undefined && p.windowsBuild < 26100) {
+    return { cause: reason ?? `agy's sandbox needs Windows 11 24H2 or later (this is build ${p.windowsBuild}).`, fix: ["Update to Windows 11 24H2 with the August 2026 update or later."] };
+  }
+  return {
+    cause: reason ?? "agy does not offer auto mode. Its sandbox may not work on this system, or auto mode is not rolled out to your account (business accounts do not get it).",
+    fix: ["Run `agy` in a terminal and open /config: Agent Mode shows agy's reason."],
+  };
+}
+
+/** agy's shared config. Over ACP, agy's sandbox takes its extra mounts from
+ *  userSettings.globalPermissionGrants.allow here; it ignores the rules in
+ *  antigravity-cli/settings.json (google-antigravity/antigravity-cli#1716). */
+export const sharedConfigPath = (home = os.homedir()) => path.join(home, ".gemini", "config", "config.json");
+
+/**
+ * On a Nix-built agy, agy's sandbox cannot start commands without read_file
+ * rules for the Nix store: agy does not mount /nix, and its sandbox helper
+ * needs the Nix glibc ("sbox: exec /proc/self/exe: no such file or directory").
+ */
+export function nixRulesMissing(agyPath: string | undefined, configFile = sharedConfigPath(), home = os.homedir()): string[] {
+  if (!agyPath?.startsWith("/nix/store/")) return [];
+  const allow: unknown = readJson(configFile)?.userSettings?.globalPermissionGrants?.allow;
+  const have = new Set(Array.isArray(allow) ? allow : []);
+  const want = ["read_file(/nix/store)", `read_file(${path.join(home, ".nix-profile")})`, `read_file(${path.join(home, ".local", "state", "nix", "profiles")})`];
+  if (have.has("read_file(*)") || have.has("read_file(/nix)") || have.has("read_file(/nix/store)")) return [];
+  return want.filter((r) => !have.has(r));
+}
+
+/** The real path of a command on PATH. */
+export function resolveCommand(command: string, envPath = process.env.PATH ?? ""): string | undefined {
+  const candidates = command.includes("/") ? [command] : envPath.split(path.delimiter).filter(Boolean).map((d) => path.join(d, command));
   for (const c of candidates) {
     try {
       fs.accessSync(c, fs.constants.X_OK);
       return fs.realpathSync(c);
     } catch {}
   }
-  throw new Error(`${command} not found in PATH`);
+  return undefined;
 }
 
-export interface BwrapInput {
-  home: string;
-  uid: number;
-  workspace: string[];
-  readOnly: string[];
-  readWrite: string[];
-  /** The settings copy with enableTerminalSandbox: false. */
-  settingsFile?: string;
-  /** The filtered D-Bus socket. */
-  busSocket?: string;
-  /** Symlinks to recreate, as [target, path], for example ~/.nix-profile. */
-  links?: [string, string][];
-  /** Root folder links of the host, for example { "/bin": "usr/bin" }. */
-  rootLinks: Record<string, string | undefined>;
-  unsetEnv: string[];
-  command: string[];
-}
-
-/** The bwrap arguments. Mount order matters: parents before children. */
-export function bwrapArgs(o: BwrapInput): string[] {
-  const a = ["--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts"];
-  a.push("--ro-bind", "/usr", "/usr");
-  for (const dir of ["/bin", "/sbin", "/lib", "/lib64"]) {
-    const link = o.rootLinks[dir];
-    if (link) a.push("--symlink", link, dir);
-    else a.push("--ro-bind-try", dir, dir);
-  }
-  a.push("--ro-bind", "/etc", "/etc", "--ro-bind-try", "/nix", "/nix", "--ro-bind-try", "/opt", "/opt", "--ro-bind", "/sys", "/sys");
-  a.push("--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp");
-  a.push("--ro-bind-try", "/run/systemd/resolve", "/run/systemd/resolve");
-  a.push("--tmpfs", o.home);
-  // One list, parents first, so a child mount is not hidden by its parent.
-  // Read-write wins over read-only for the same path. Only the cwd must exist.
-  const mounts = new Map<string, string>();
-  for (const p of o.readOnly) mounts.set(path.resolve(p), "--ro-bind-try");
-  for (const p of [...o.readWrite, ...o.workspace.slice(1)]) mounts.set(path.resolve(p), "--bind-try");
-  mounts.set(path.resolve(o.workspace[0]), "--bind");
-  const depth = (p: string) => p.split("/").length;
-  const done: [string, string][] = [];
-  for (const [p, flag] of [...mounts].sort(([x], [y]) => depth(x) - depth(y) || x.localeCompare(y))) {
-    // A read-only folder inside another mount is already there (and may be a symlink).
-    if (flag === "--ro-bind-try" && done.some(([d]) => inside(p, d))) continue;
-    a.push(flag, p, p);
-    done.push([p, flag]);
-  }
-  for (const [target, p] of o.links ?? []) if (!done.some(([d]) => inside(p, d))) a.push("--symlink", target, p);
-  if (o.settingsFile) {
-    const target = path.join(o.home, ".gemini", "antigravity-cli", "settings.json");
-    a.push("--ro-bind", o.settingsFile, target);
-  }
-  const run = `/run/user/${o.uid}`;
-  a.push("--dir", run, "--setenv", "XDG_RUNTIME_DIR", run);
-  if (o.busSocket) a.push("--ro-bind", o.busSocket, `${run}/bus`, "--setenv", "DBUS_SESSION_BUS_ADDRESS", `unix:path=${run}/bus`);
-  else a.push("--unsetenv", "DBUS_SESSION_BUS_ADDRESS");
-  for (const name of o.unsetEnv) a.push("--unsetenv", name);
-  a.push("--unsetenv", "SSH_AUTH_SOCK", "--chdir", o.workspace[0]);
-  return [...a, "--", ...o.command];
-}
-
-// ---- the D-Bus proxy: one per Pi process ----
-
-let proxy: { child: ChildProcess; socket: string } | undefined;
-
-async function startProxy(dir: string): Promise<string | undefined> {
-  if (proxy && proxy.child.exitCode === null) return proxy.socket;
-  const address = process.env.DBUS_SESSION_BUS_ADDRESS;
-  if (!address) return undefined;
-  const socket = path.join(dir, "bus");
-  fs.rmSync(socket, { force: true });
-  let child: ChildProcess;
+function readJson(file: string): any {
   try {
-    // --fd=3: the proxy stops when Pi's end of the pipe closes, also on a crash.
-    child = spawn("xdg-dbus-proxy", ["--fd=3", address, socket, "--filter", `--talk=${SECRETS_BUS}`], { stdio: ["ignore", "ignore", "ignore", "pipe"] });
+    return JSON.parse(fs.readFileSync(file, "utf8")) ?? undefined;
   } catch {
     return undefined;
   }
-  const failed = new Promise<undefined>((resolve) => {
-    child.once("error", () => resolve(undefined));
-    child.once("exit", () => resolve(undefined));
-  });
-  child.unref();
-  (child.stdio[3] as any)?.unref?.();
-  const ready = (async () => {
-    for (let i = 0; i < 60; i++) {
-      if (fs.existsSync(socket)) return socket;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-    return undefined;
-  })();
-  const result = await Promise.race([ready, failed]);
-  if (!result) {
-    child.kill();
-    log({ event: "sandbox_dbus_failed" });
-    return undefined;
-  }
-  proxy = { child, socket };
-  return socket;
-}
-
-export function stopSandbox() {
-  proxy?.child.kill();
-  proxy = undefined;
-  fs.rmSync(path.join(process.env.XDG_RUNTIME_DIR || os.tmpdir(), `pi-agy-acp-${process.pid}`), { recursive: true, force: true });
-}
-
-/** A folder for this Pi process: the bus socket, the settings copy, scratch sessions. */
-export function stateDir(): string {
-  const base = process.env.XDG_RUNTIME_DIR || os.tmpdir();
-  const dir = path.join(base, `pi-agy-acp-${process.pid}`);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
-}
-
-function settingsCopy(home: string, dir: string): string {
-  let data: any = {};
-  try {
-    data = JSON.parse(fs.readFileSync(path.join(home, ".gemini", "antigravity-cli", "settings.json"), "utf8")) ?? {};
-  } catch {}
-  data.enableTerminalSandbox = false;
-  const file = path.join(dir, "settings.json");
-  fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  return file;
-}
-
-function rootLinks(): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = {};
-  for (const dir of ["/bin", "/sbin", "/lib", "/lib64"]) {
-    try {
-      out[dir] = fs.lstatSync(dir).isSymbolicLink() ? fs.readlinkSync(dir) : undefined;
-    } catch {}
-  }
-  return out;
-}
-
-/** The bwrap command that runs `command args` for this workspace. */
-export async function sandboxLaunch(
-  ws: Workspace,
-  cfg: SandboxConfig,
-  command: string,
-  args: string[],
-): Promise<{ command: string; args: string[]; scratch: string }> {
-  const home = os.homedir();
-  const dir = stateDir();
-  const scratch = path.join(dir, "scratch");
-  fs.mkdirSync(scratch, { recursive: true });
-  const workspace = [ws.cwd, ...ws.dirs];
-  for (const d of [...workspace]) {
-    const common = gitCommonDir(d);
-    if (common) workspace.push(common);
-  }
-  const pathDirs = (process.env.PATH ?? "").split(":").filter((d) => d.startsWith(`${home}/`));
-  const wanted = [
-    ...pathDirs,
-    path.join(home, ".nix-profile"),
-    path.join(home, ".config", "git"),
-    path.join(home, ".gitconfig"),
-    path.dirname(path.dirname(BRIDGE)),
-    ...cfg.readOnly,
-  ].filter((p) => p.startsWith("/"));
-  const home_ = homeMounts(wanted, home, new Set(pathDirs));
-  // Paths outside $HOME (for example /opt/x) are mounted as they are.
-  const readOnly = [...home_.binds, ...wanted.filter((p) => !inside(p, home))];
-  const readWrite = [path.join(home, ".gemini"), path.join(home, ".config", "antigravity"), path.join(home, ".cache", "antigravity"), scratch, ...cfg.readWrite];
-  const busSocket = await startProxy(dir);
-  if (!busSocket) log({ event: "sandbox_no_dbus" });
-  const out = bwrapArgs({
-    home,
-    uid: process.getuid?.() ?? 1000,
-    workspace,
-    readOnly,
-    readWrite,
-    settingsFile: settingsCopy(home, dir),
-    links: home_.links,
-    busSocket,
-    rootLinks: rootLinks(),
-    unsetEnv: Object.keys(process.env).filter((k) => SECRET_ENV.test(k)),
-    command: [resolveCommand(command), ...args],
-  });
-  log({ event: "sandbox_launch", mounts: workspace.length, dbus: !!busSocket });
-  return { command: "bwrap", args: out, scratch };
 }
