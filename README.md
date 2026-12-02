@@ -21,15 +21,16 @@ Needs Node 22.19+, the `agy` CLI, and an interactive Pi session. Print and RPC m
 - **Streaming:** text, thinking, one line per tool call, token usage, and session titles. Escape cancels.
 - **Cost:** Pi counts an API-equivalent cost: the turn's tokens at the model maker's API price (Google for Gemini, Anthropic for Claude). You pay a subscription, so this is not a bill. The price comes from Pi's model registry. When the registry has no price for a model, pi-agy-acp gets Pi's catalog from pi.dev, once a day (`~/.pi/agent/state/pi-agy-acp-prices.json`). GPT-OSS has no price and shows $0.
 - **Steering:** a message that you send during a turn goes to agy at once.
-- **Permissions:** agy runs in auto mode. Its permission prompts open as Pi dialogs. agy ignores the allow rules in its `settings.json` over ACP, so Pi applies agy's `mcp(<server>/<tool>)` rules for agy's own MCP tools (`*` matches any text; `deny` and `ask` rules win). Other rule forms still ask.
-- **Workspace folders:** agy asks before it touches files outside its workspace. A child agent's folder joins the workspace at the next turn. For a linked git worktree, the folder that holds it joins (for example `~/.local/share/worktrees/<project>`), so new worktrees of the project do not change the list. Each change restarts agy, and agy loses its prompt cache. In the sandbox, agy can then read and write all worktrees in that folder. For a file outside the workspace, the dialog also offers "Allow <repo or worktree folder> for this session" and "Always allow <parent folder>". `/antigravity-status` shows the extra folders.
+- **Permissions:** agy runs in auto mode when its sandbox works (see [Sandbox](#sandbox)). Its permission prompts open as Pi dialogs. agy ignores the allow rules in its `settings.json` over ACP, so Pi applies agy's `mcp(<server>/<tool>)` rules for agy's own MCP tools (`*` matches any text; `deny` and `ask` rules win). Other rule forms still ask.
+- **Sandbox:** agy's own terminal sandbox (auto mode), with a clear warning, the cause, and a choice when it is not available. See [Sandbox](#sandbox).
+- **Workspace folders:** agy asks before it touches files outside its workspace. A child agent's folder joins the workspace at the next turn. For a linked git worktree, the folder that holds it joins (for example `~/.local/share/worktrees/<project>`), so new worktrees of the project do not change the list. Each change restarts agy, and agy loses its prompt cache. For a file outside the workspace, the dialog also offers "Allow <repo or worktree folder> for this session" and "Always allow <parent folder>". `/antigravity-status` shows the extra folders.
 - **agy commands:** `/agy <command> [args]`, for example `/agy goal …`. `/compact` runs agy's own compaction, and Pi shows agy's summary as a collapsed compaction entry.
 - **Background work:** when agy continues by itself, Pi shows the result as a message.
 - **Pi's tools:** Gemini can call Pi's tools and your extensions' tools, for example `questionnaire`, `web_search`, MCP tools, or an `agent` tool. See [Pi's tools](#pis-tools).
 - **agy subagents:** agy's own subagents and swarm members show as read-only `agy-<role>` rows in the agent list. Subagents that agy stopped (killed) are not in the list. Enter on a row opens the subagent's transcript in a Rex floating pane that follows new steps (`q` closes it); outside Rex, it opens in Pi. `/agy-subagents` lists all of them, also the stopped ones.
 - **Instructions:** agy reads the project's `AGENTS.md` and `GEMINI.md` itself. It does not read Pi's global `~/.pi/agent/AGENTS.md`. agy's global rules are in `~/.gemini/AGENTS.md` (or `~/.gemini/GEMINI.md`, or `~/.gemini/config/rules/`). To use one file for both: `ln -s ~/.pi/agent/AGENTS.md ~/.gemini/AGENTS.md`.
 - **Tool status:** the `agy: <tool>` line below the editor shows the agy tool that runs now. It clears when the tool ends.
-- **Status:** `/antigravity-status` shows sign-in, tier, quota, session, automatic turns, and subagents.
+- **Status:** `/antigravity-status` shows sign-in, tier, quota, session, mode, sandbox, automatic turns, and subagents.
 - **Suspension stop:** when Google's suspension notice arrives, all Antigravity turns and Pi tool calls from agy stop.
 
 ## Pi's tools
@@ -53,48 +54,78 @@ A call works in four steps:
 
 agy's permission prompt for a Pi tool is approved at once, because Pi does its own checks when it runs the tool. A child agent that agy starts with an `agent` tool must have a `provider/model` that is not `antigravity/*`.
 
-## Sandbox (Linux)
+## Sandbox
 
-Set `PI_ANTIGRAVITY_SANDBOX=bwrap`, or `"sandbox": "bwrap"` in `~/.pi/agent/pi-agy-acp.json`, to run agy and every command that it starts inside [bubblewrap](https://github.com/containers/bubblewrap). agy then sees:
+pi-agy-acp uses agy's own terminal sandbox. pi-agy-acp has no sandbox of its own.
 
-| What | Access |
-|---|---|
-| `/usr`, `/etc`, `/nix`, your `PATH` folders and their install folders, git config | read-only |
-| The workspace: the cwd, the extra folders, and the git folders of worktrees | read-write |
-| `~/.gemini`, `~/.config/antigravity`, `~/.cache/antigravity` | read-write |
-| The rest of your home (`~/.ssh`, `~/.pi/agent/auth.json`, other projects), the host `/tmp` | not there |
-| Env vars with `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `CREDENTIAL` in the name, and `SSH_AUTH_SOCK` | removed |
-| The desktop keyring (agy's sign-in) | through `xdg-dbus-proxy`, only `org.freedesktop.secrets`. The filter allows the whole service, so agy can also ask for other secrets in the keyring |
-| Network | the same as the host, so agy's traffic to Google does not change |
+agy runs its shell commands in an OS sandbox: Linux namespaces, macOS `sandbox-exec`, or Windows 11 24H2+ process isolation. In the sandbox, a command can write to the workspace, cannot see `~/.ssh`, `~/.config`, or `.env`, and has no network. agy offers its `auto` mode only when this sandbox works, so pi-agy-acp uses:
 
-Inside the sandbox, agy gets a copy of its settings with `enableTerminalSandbox: false`. agy's own terminal sandbox cannot start a Nix-built agy, and bwrap already contains every agy process. The host agy and its settings do not change. A change of the cwd or the extra folders restarts agy between turns with the new mounts.
+| agy's sandbox | Mode | What agy asks |
+|---|---|---|
+| Works | `auto` | Edits in the workspace and commands in the sandbox run without a question. agy's own reviewer checks commands that must leave the sandbox (for example network access), and asks you about risky ones. |
+| Not available, or `"sandbox": "off"` | `accept-edits` | Edits in the workspace run without a question. Every command asks first, and runs on your system with no sandbox. |
 
-Add folders in `~/.pi/agent/pi-agy-acp.json`: `"sandboxReadOnly": ["~/tools"]`, `"sandboxReadWrite": ["/data"]`. Needs `bwrap` and `xdg-dbus-proxy` (Fedora installs both with Flatpak).
+When the sandbox is not available, Pi tells you the probable cause and the fix, and asks:
+
+- **Continue without sandbox (until Pi restarts)**
+- **Always continue without sandbox**: writes `"sandbox": "off"` to `~/.pi/agent/pi-agy-acp.json`. Remove it to use the sandbox again.
+- **Stop**
+
+`/antigravity-status` shows the sandbox state.
+
+### Ubuntu 23.10 and later: AppArmor
+
+Ubuntu blocks unprivileged user namespaces (`kernel.apparmor_restrict_unprivileged_userns = 1`), so agy's sandbox cannot start. agy then says `Terminal sandbox unavailable: AppArmor restricts unprivileged user namespaces`. Two fixes:
+
+1. **An AppArmor profile for agy only (recommended).** It allows user namespaces for agy and changes nothing else. Change the path to your agy (`readlink -f "$(command -v agy)"`); [docs/apparmor-agy](docs/apparmor-agy) covers the usual install paths and Nix:
+
+   ```sh
+   sudo tee /etc/apparmor.d/agy >/dev/null <<'EOF'
+   abi <abi/4.0>,
+   include <tunables/global>
+   profile agy /usr/local/bin/agy flags=(unconfined) {
+     userns,
+     include if exists <local/agy>
+   }
+   EOF
+   sudo apparmor_parser -r /etc/apparmor.d/agy
+   ```
+
+2. **Allow user namespaces for all programs:** `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` (put `kernel.apparmor_restrict_unprivileged_userns=0` in `/etc/sysctl.d/60-userns.conf` to keep it after a reboot). This is the default on Fedora, Arch, and Debian. It makes more kernel code reachable for local programs, so kernel privilege-escalation bugs are easier to use.
+
+Restart Pi after the fix.
+
+### Nix
+
+agy's sandbox does not mount `/nix`. A Nix-built agy then cannot start sandboxed commands (`connecting to sandbox server: … connection reset by peer`; agy's log says `sbox: exec /proc/self/exe: no such file or directory`). Allow the Nix store in agy's shared config, `~/.gemini/config/config.json`:
+
+```json
+{
+  "userSettings": {
+    "globalPermissionGrants": {
+      "allow": ["read_file(/nix/store)", "read_file(/home/<you>/.nix-profile)", "read_file(/home/<you>/.local/state/nix/profiles)"]
+    }
+  }
+}
+```
+
+Over ACP, agy's sandbox reads extra folders only from this file. It ignores the `read_file` rules in `~/.gemini/antigravity-cli/settings.json` ([antigravity-cli#1716](https://github.com/google-antigravity/antigravity-cli/issues/1716)). Pi tells you when the rules are missing.
+
+### Extra folders in the sandbox
+
+Add `read_file(/path)` (read-only) or `write_file(/path)` (read-write) to the same `globalPermissionGrants.allow` list. Use absolute paths; globs break the sandbox. For example, `read_file(/home/<you>/.config/gh)` lets `gh` read its config.
 
 ### Project config
 
 A project can have its own `.pi/pi-agy-acp.json`. pi-agy-acp reads it only when Pi trusts the project. It adds to the user config, and it can have:
 
-- `additionalDirectories`: folders that are always in agy's workspace for this project. In the sandbox, they are mounted read-write.
-- `sandboxReadOnly` and `sandboxReadWrite`: extra sandbox folders.
+- `additionalDirectories`: folders that are always in agy's workspace for this project.
 
 Paths can start with `~/` or be relative to the project. A project config cannot turn the sandbox on or off. Example for a project whose worktrees are in `~/.local/share/worktrees/<project>`:
 
 ```json
 { "additionalDirectories": ["~/.local/share/worktrees/kojama"] }
 ```
-
-When agy makes a worktree outside its workspace in the sandbox, the files go to the sandbox's temporary home and are lost when agy stops. Add the worktree folder as above.
-
-### GitHub CLI in the sandbox
-
-`gh` does not work in the sandbox by default: `~/.config/gh` is not there, so `gh` says `gh auth login`. To let agy use your GitHub account, add the folder as read-only:
-
-```json
-{ "sandbox": "bwrap", "sandboxReadOnly": ["~/.config/gh"] }
-```
-
-`gh` then gets its token from the keyring (through the same D-Bus proxy) or from `hosts.yml`. Restart Pi after the change.
 
 ## How it works
 
@@ -112,12 +143,12 @@ agy uses its own file and shell tools and its own system prompt. Pi's system pro
 
 | pi-agy-acp | T3 Code |
 |---|---|
-| Starts `agy acp` (optionally inside a local bubblewrap sandbox, which does not change agy's network traffic) | Same, with its own profile flags |
+| Starts `agy acp` | Same, with its own profile flags |
 | `initialize`: can read files; no file writes, no terminal | Same capabilities |
 | `session/new` with the cwd, one MCP server (a stdio bridge to Pi's tools), and a short `systemPrompt.append` | Same: its `t3-code` MCP server and a system prompt append |
 | `session/resume`, `session/close` | Same, and also `session/load`, `fork`, and `list` |
 | `additionalDirectories` on new and resume; a change restarts agy between turns | Same: tracked folders and worktrees, sent on new, resume, load, and fork |
-| `set_config_option`: `mode=auto`, `model`, `thought_level` at each turn | Same |
+| `set_config_option`: `mode=auto` (or `accept-edits` without agy's sandbox), `model`, `thought_level` at each turn | Same |
 | `session/prompt` with text, images, and files; a prompt during a turn as a steer | Same, also audio and PDF links |
 | `session/cancel` on Escape, and when agy calls a Pi tool (Pi runs the tool, and the result is the next prompt) | Same on Escape, then `session/close`; its MCP tools answer in the same turn |
 | A scratch session in a temp folder to read the model list | Same (`t3-antigravity-setup-*`) |
@@ -143,8 +174,8 @@ T3 Code also does things that Pi does not do: its own sign-in flow, a `zed` clie
 | `PI_ANTIGRAVITY_PI_TOOLS` | on | `0` gives agy none of Pi's tools |
 | `PI_ANTIGRAVITY_EXCLUDE_TOOLS` | none | More Pi tools that agy does not get, comma-separated (for example `agent,web_search`) |
 | `PI_ANTIGRAVITY_LOG` | off | `1` writes `/tmp/pi-antigravity-<pid>.jsonl` (no message text) |
-| `PI_ANTIGRAVITY_CONFIG` | `~/.pi/agent/pi-agy-acp.json` | File with the "always" folders (`additionalDirectories`) and the sandbox settings |
-| `PI_ANTIGRAVITY_SANDBOX` | `off` | `bwrap` runs agy in bubblewrap (see Sandbox) |
+| `PI_ANTIGRAVITY_CONFIG` | `~/.pi/agent/pi-agy-acp.json` | File with the "always" folders (`additionalDirectories`) and `sandbox` |
+| `PI_ANTIGRAVITY_SANDBOX` | `on` | `off` never uses agy's sandbox (auto mode) and never asks (see [Sandbox](#sandbox)). Same as `"sandbox": "off"` in the config file |
 
 ## License
 

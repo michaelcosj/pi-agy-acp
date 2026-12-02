@@ -1,0 +1,28 @@
+# AppArmor profile for the Antigravity CLI (agy).
+#
+# It lets agy create unprivileged user namespaces, which agy's terminal
+# sandbox needs on Ubuntu 23.10 and later (kernel.apparmor_restrict_unprivileged_userns = 1).
+# It does not confine agy: agy runs as it does without the profile.
+#
+# The attachment covers the usual install paths. Check yours with:
+#   readlink -f "$(command -v agy)"
+# and add it if it is not covered. AppArmor matches the real path, after symlinks.
+#
+# The Nix glob matches every version of the package. On a multi-user Nix
+# system, any user can add a store path with that name; on a single-user
+# machine this does not matter.
+#
+# Install:
+#   sudo cp apparmor-agy /etc/apparmor.d/agy
+#   sudo apparmor_parser -r /etc/apparmor.d/agy
+# Then restart Pi. Remove: sudo apparmor_parser -R /etc/apparmor.d/agy && sudo rm /etc/apparmor.d/agy
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile agy /{usr/bin/agy,usr/local/bin/agy,opt/**/agy,home/*/.local/bin/agy,home/*/.local/share/**/agy,nix/store/*-antigravity-cli-*/bin/agy} flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides.
+  include if exists <local/agy>
+}
