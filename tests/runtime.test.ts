@@ -322,6 +322,8 @@ test("a child agent's folder joins the workspace at the next turn", async () => 
   const two = await run(runtime, [user("dirs"), one.result, user("dirs")]);
   const t2 = two.result.content.map((b: any) => b.text ?? "").join("");
   assert.match(t2, /dirs \["\/tmp\/child-wt"\]/);
+  // The running agy took the new list (session/resume): no restart.
+  assert.equal(/pid (\d+)/.exec(t2)?.[1], /pid (\d+)/.exec(t1)?.[1]);
   runtime.stop();
 });
 

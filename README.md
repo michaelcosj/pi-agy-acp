@@ -25,7 +25,7 @@ On Ubuntu 23.10+ and with a Nix-built agy, agy's sandbox needs a one-time fix. P
 - **Steering:** a message that you send during a turn goes to agy at once.
 - **Permissions:** agy runs in auto mode when its sandbox works (see [Sandbox](#sandbox)). Its permission prompts open as Pi dialogs. agy ignores the allow rules in its `settings.json` over ACP, so Pi applies agy's `mcp(<server>/<tool>)` rules for agy's own MCP tools (`*` matches any text; `deny` and `ask` rules win). Other rule forms still ask.
 - **Sandbox:** agy's own terminal sandbox (auto mode), with a clear warning, the cause, and a choice when it is not available. See [Sandbox](#sandbox).
-- **Workspace folders:** agy asks before it touches files outside its workspace. A child agent's folder joins the workspace at the next turn. For a linked git worktree, the folder that holds it joins (for example `~/.local/share/worktrees/<project>`), so new worktrees of the project do not change the list. Each change restarts agy, and agy loses its prompt cache. For a file outside the workspace, the dialog also offers "Allow <repo or worktree folder> for this session" and "Always allow <parent folder>". `/antigravity-status` shows the extra folders.
+- **Workspace folders:** agy asks before it touches files outside its workspace. A child agent's folder joins the workspace at the next turn. For a linked git worktree, the folder that holds it joins (for example `~/.local/share/worktrees/<project>`), so new worktrees of the project do not change the list. A change goes to the running agy at the next turn (`session/resume`), so agy keeps its prompt cache. If agy refuses it, pi-agy-acp restarts agy. For a file outside the workspace, the dialog also offers "Allow <repo or worktree folder> for this session" and "Always allow <parent folder>". `/antigravity-status` shows the extra folders.
 - **agy commands:** `/agy <command> [args]`, for example `/agy goal …`. `/compact` runs agy's own compaction, and Pi shows agy's summary as a collapsed compaction entry.
 - **Background work:** when agy continues by itself, Pi shows the result as a message.
 - **Pi's tools:** Gemini can call Pi's tools and your extensions' tools, for example `questionnaire`, `web_search`, MCP tools, or an `agent` tool. See [Pi's tools](#pis-tools).
@@ -38,7 +38,7 @@ On Ubuntu 23.10+ and with a Nix-built agy, agy's sandbox needs a one-time fix. P
 
 ## Pi's tools
 
-agy gets each active Pi tool on a local MCP server named `pi`. agy gets the list when it opens the session (at start, and when it restarts, for example after a folder change or 15 minutes idle). The list stays the same while agy runs, because a new tool list makes agy lose its prompt cache. A tool that you turn on later reaches agy after its next restart.
+agy gets each active Pi tool on a local MCP server named `pi`. agy gets the list when it opens the session (at start, and when it restarts, for example after 15 minutes idle). The list stays the same while agy runs, because a new tool list makes agy lose its prompt cache. A tool that you turn on later reaches agy after its next restart.
 
 These tools are not sent:
 

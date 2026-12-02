@@ -193,11 +193,24 @@ export class Runtime {
   async session(cwd: string): Promise<{ agy: AgyProcess; sessionId: string; fresh: boolean }> {
     const additionalDirectories = this.dirs.list(cwd);
     const dirsKey = additionalDirectories.join("\n");
-    // agy gets the folder list only when it opens a session, so a changed list
-    // restarts agy and resumes the session, as T3 Code does. Between turns only.
+    // agy gets the folder list when it opens a session. A changed list: resume
+    // the session again in the running agy (it keeps its prompt cache and Pi's
+    // tool list). If agy refuses, restart agy and resume. Between turns only.
     if (this.binding?.cwd === cwd && this.unsubscribe && dirsKey !== this.sentDirs && !this.activePrompt) {
-      log({ event: "dirs_restart", count: additionalDirectories.length });
-      this.restartAgy();
+      const live = this.process;
+      const sid = this.binding.sessionId;
+      try {
+        if (!live) throw new Error("agy is not running");
+        this.absorb(await live.resumeSession(sid, cwd, { mcpServers: this.mcpServers(), additionalDirectories }));
+        this.sentDirs = dirsKey;
+        // agy can reset the session's mode and options on resume.
+        this.applied.clear();
+        log({ event: "dirs_resume", count: additionalDirectories.length });
+      } catch (e) {
+        if (isAuthRequired(e)) throw e;
+        log({ event: "dirs_restart", count: additionalDirectories.length, error: String((e as Error).message).slice(0, 200) });
+        this.restartAgy();
+      }
     }
     const agy = await this.ensure();
     if (this.binding && this.binding.cwd === cwd && this.unsubscribe) {

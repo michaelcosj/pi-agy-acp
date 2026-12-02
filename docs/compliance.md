@@ -12,7 +12,7 @@ pi-agy-acp follows Google's rules for third-party harnesses (see [Terms of servi
 | `initialize`: can read files; no file writes, no terminal | Same capabilities |
 | `session/new` with the cwd, one MCP server (a stdio bridge to Pi's tools), and a short `systemPrompt.append` | Same: its `t3-code` MCP server and a system prompt append |
 | `session/resume`, `session/close` | Same, and also `session/load`, `fork`, and `list` |
-| `additionalDirectories` on new and resume; a change restarts agy between turns | Same: tracked folders and worktrees, sent on new, resume, load, and fork |
+| `additionalDirectories` on new and resume; a change resumes the session again between turns (restarts agy if that fails) | Same: tracked folders and worktrees, sent on new, resume, load, and fork |
 | `set_config_option`: `mode=auto` (or `accept-edits` without agy's sandbox), `model`, `thought_level` at each turn | Same |
 | `session/prompt` with text, images, and files; a prompt during a turn as a steer | Same, also audio and PDF links |
 | `session/cancel` on Escape, and when agy calls a Pi tool (Pi runs the tool, and the result is the next prompt) | Same on Escape, then `session/close`; its MCP tools answer in the same turn |
