@@ -159,9 +159,9 @@ Risk: Google decides what is permitted, and its systems can make mistakes. Read 
 
 | Platform | State |
 |---|---|
-| Linux | Tested (Ubuntu, agy 1.5) |
+| Linux | Tested (Ubuntu, agy 1.5). CI runs the tests |
 | macOS | Not tested. CI runs the tests |
-| Windows | Not tested. CI runs the tests. agy's sandbox needs Windows 11 24H2 or later |
+| Windows | Not tested. CI runs the tests, but does not fail on them yet (the tests use POSIX paths). agy's sandbox needs Windows 11 24H2 or later |
 
 ## Optional integrations
 
