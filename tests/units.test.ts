@@ -250,11 +250,11 @@ test("dirs: inside, too wide, covers, nested folders", async () => {
   const { Dirs, inside, tooWide, requestPaths, readAlways, addAlways } = await import("../src/dirs.ts");
   assert.ok(inside("/a/b/c", "/a/b") && inside("/a/b", "/a/b") && !inside("/a/bc", "/a/b"));
   assert.ok(tooWide("/home/m", "/home/m") && tooWide("/home", "/home/m") && tooWide("/", "/home/m"));
-  assert.ok(!tooWide("/home/m/.local/share/worktrees/kojama", "/home/m"));
-  const d = new Dirs(() => ["/w/kojama"]);
-  assert.ok(!d.add("/w/kojama/phone-page", "/p"));
+  assert.ok(!tooWide("/home/m/.local/share/worktrees/my-app", "/home/m"));
+  const d = new Dirs(() => ["/w/my-app"]);
+  assert.ok(!d.add("/w/my-app/feature-x", "/p"));
   assert.ok(d.add("/x/y", "/p") && !d.add("/x/y/z", "/p") && !d.add("/p/sub", "/p"));
-  assert.deepEqual(d.list("/p"), ["/w/kojama", "/x/y"]);
+  assert.deepEqual(d.list("/p"), ["/w/my-app", "/x/y"]);
   assert.ok(d.covers(["/x/y/f"], "/p") && !d.covers(["/p/f"], "/p") && !d.covers([], "/p") && !d.covers(["/x/y/f", "/z"], "/p"));
   assert.deepEqual(requestPaths({ toolCall: { locations: [{ path: "a.md" }], rawInput: { AbsolutePath: "/b" } } }, "/p"), ["/p/a.md", "/b"]);
   const fs = await import("node:fs");
@@ -266,9 +266,9 @@ test("dirs: inside, too wide, covers, nested folders", async () => {
   addAlways("/w/a", file);
   assert.deepEqual(readAlways(file), ["/w/a"]);
   // A project config: ~ and paths relative to the project.
-  fs.writeFileSync(file, JSON.stringify({ additionalDirectories: ["~/wt/kojama", "../kojama-scratch", "/abs", 3] }));
-  assert.deepEqual(readAlways(file, "/home/u/p", "/home/u"), ["/home/u/wt/kojama", "/home/u/kojama-scratch", "/abs"]);
-  assert.deepEqual(readAlways(file, undefined, "/home/u"), ["/home/u/wt/kojama", "/abs"]);
+  fs.writeFileSync(file, JSON.stringify({ additionalDirectories: ["~/wt/my-app", "../my-app-scratch", "/abs", 3] }));
+  assert.deepEqual(readAlways(file, "/home/u/p", "/home/u"), ["/home/u/wt/my-app", "/home/u/my-app-scratch", "/abs"]);
+  assert.deepEqual(readAlways(file, undefined, "/home/u"), ["/home/u/wt/my-app", "/abs"]);
 });
 
 test("project config: read only when Pi trusts the project", async () => {
@@ -468,4 +468,36 @@ test("stableRoot: a linked worktree gives its folder; other folders stay", async
   fs.writeFileSync(path.join(home, "feat2", ".git"), `gitdir: ${path.join(main, ".git", "worktrees", "feat")}\n`);
   assert.equal(stableRoot(path.join(home, "feat2"), home), path.join(home, "feat2"));
   fs.rmSync(home, { recursive: true, force: true });
+});
+
+test("cards: diff text, collapsed and expanded", async () => {
+  const { fileDiff } = await import("../src/diffs.ts");
+  const { diffLines, diffSummary } = await import("../src/cards.ts");
+  const a = fileDiff("a.txt", "one\ntwo\n", "one\n2\n")!;
+  const n = fileDiff("n.txt", undefined, "x\n")!;
+  assert.equal(fileDiff("same.txt", "x", "x"), undefined);
+  const card = { files: [a, n] };
+  assert.equal(diffSummary(card), "agy changed 2 files +2 −1");
+  assert.deepEqual(diffLines(card, false), ["agy changed 2 files +2 −1", "  a.txt +1 −1", "  n.txt (new) +1 −0"]);
+  assert.deepEqual(diffLines(card, true), ["agy changed 2 files +2 −1", "  a.txt +1 −1", "     1 one", "    -2 two", "    +2 2", "  n.txt (new) +1 −0", "    +1 x"]);
+});
+
+test("cards: subagent text, widget, and click state", async () => {
+  const { isOpen, lastStep, subagentLines, widgetLines } = await import("../src/cards.ts");
+  const now = 1_000_000;
+  const s = { id: "x", role: "researcher", status: "working" as const, startedAt: now - 125_000, updatedAt: now };
+  const steps = [
+    { index: 0, type: "USER_INPUT", text: "find it" },
+    { index: 1, type: "PLANNER_RESPONSE", tools: ["view_file"] },
+  ];
+  assert.equal(lastStep(steps), "▸ view_file");
+  assert.deepEqual(subagentLines(s, { id: "x" }, steps, false, now), ["agy subagent researcher · working · 2m", "  ▸ view_file"]);
+  const done = { ...s, status: "idle" as const, lastReply: "found\nmore", updatedAt: now - 5_000 };
+  assert.deepEqual(subagentLines(done, { id: "x" }, steps, false, now), ["agy subagent researcher · idle · 2m", "  found"]);
+  assert.deepEqual(subagentLines(done, { id: "x" }, steps, true, now).slice(1), ["  input: find it", "  ▸ view_file", "", "  last reply:", "  found", "  more"]);
+  assert.deepEqual(subagentLines(undefined, { id: "x", role: "old" }, [], false, now), ["agy subagent old · no longer listed"]);
+  assert.deepEqual(widgetLines([s, done], now), ["agy subagents working: researcher (2m)"]);
+  assert.equal(widgetLines([done], now), undefined);
+  assert.equal(isOpen("never-clicked", false), false);
+  assert.equal(isOpen("never-clicked", true), true);
 });

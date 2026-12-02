@@ -20,7 +20,7 @@ On Ubuntu 23.10+ and with a Nix-built agy, agy's sandbox needs a one-time fix. P
 ## Features
 
 - **Models:** every model that agy offers (`antigravity/*`), with thinking levels, in Pi's model picker.
-- **Streaming:** text, thinking, one line per tool call, token usage, and session titles. Escape cancels.
+- **Streaming:** text, thinking, one line per tool call (with `+added −removed` for edits and the exit code of a failed command), token usage, and session titles. Escape cancels.
 - **Cost:** Pi counts an API-equivalent cost: the turn's tokens at the model maker's API price (Google for Gemini, Anthropic for Claude). You pay a subscription, so this is not a bill. The price comes from Pi's model registry. When the registry has no price for a model, pi-agy-acp gets Pi's catalog from pi.dev, once a day (`~/.pi/agent/state/pi-agy-acp-prices.json`). GPT-OSS has no price and shows $0.
 - **Steering:** a message that you send during a turn goes to agy at once.
 - **Permissions:** agy runs in auto mode when its sandbox works (see [Sandbox](#sandbox)). Its permission prompts open as Pi dialogs. agy ignores the allow rules in its `settings.json` over ACP, so Pi applies agy's `mcp(<server>/<tool>)` rules for agy's own MCP tools (`*` matches any text; `deny` and `ask` rules win). Other rule forms still ask.

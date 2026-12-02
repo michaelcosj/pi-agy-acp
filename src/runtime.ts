@@ -18,6 +18,7 @@ import { type Subagent, SubagentWatcher } from "./subagents.ts";
 import { Prices } from "./prices.ts";
 import { autoOffered, diagnoseSandbox, hostProbe, NO_SANDBOX_MODE, resolveCommand, SANDBOX_MODE, saveSandboxOff, type SandboxDiagnosis, type SandboxSetting, sandboxSetting } from "./sandbox.ts";
 import { Translator } from "./translate.ts";
+import { DIFF_ENTRY, type DiffCard } from "./diffs.ts";
 
 export const SESSION_ENTRY = "antigravity-session";
 export const WAKE_MESSAGE = "antigravity-wake";
@@ -115,6 +116,8 @@ export class Runtime {
     (list) => this.onSubagents?.(list),
   );
   onSubagents: ((list: Subagent[]) => void) | undefined;
+  /** agy's file edits of the last turn. Pi shows them as a card when the turn ends. */
+  pendingDiff: DiffCard | undefined;
   /** The agy session that Pi's session is bound to. */
   boundSessionId = () => this.binding?.sessionId;
 
@@ -462,6 +465,8 @@ export class Runtime {
     if (!text) return;
     // Display only: triggerTurn false, so Pi starts no model call (also during a turn).
     this.pi?.sendMessage({ customType: WAKE_MESSAGE, content: WAKE_PREFIX + text, display: true, details: { sessionId: this.binding?.sessionId } }, { triggerTurn: false });
+    const card = w.translator.diffs.card(this.binding?.cwd ?? this.ctx?.cwd);
+    if (card) this.pi?.appendEntry(DIFF_ENTRY, card);
     // agy wrote this itself, so it is not "unseen" history.
     this.markSeen();
   }

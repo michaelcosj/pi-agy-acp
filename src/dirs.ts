@@ -67,7 +67,7 @@ export function tooWide(dir: string, home = os.homedir()): boolean {
 
 /**
  * A stable folder for a child agent's folder. A linked git worktree gives the
- * folder that holds it (for example ~/.local/share/worktrees/kojama), so new
+ * folder that holds it (for example ~/.local/share/worktrees/<project>), so new
  * worktrees of the project do not change agy's folder list (each change
  * restarts agy and loses its prompt cache). The worktree itself when that
  * folder is too wide or holds the main checkout.

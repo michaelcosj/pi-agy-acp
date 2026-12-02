@@ -2,6 +2,7 @@
 import type { AssistantMessage, AssistantMessageEventStream, TextContent, ThinkingContent } from "@earendil-works/pi-ai";
 import type { SessionUpdate, ToolCallFields } from "./acp/types.ts";
 import { isPiTool } from "./agy-config.ts";
+import { counts, DiffSet, fileDiff } from "./diffs.ts";
 
 type Block = TextContent | ThinkingContent;
 
@@ -19,11 +20,36 @@ export const GAP = "\n\u200b";
 
 const TOOL_ICON: Record<string, string> = { completed: "✓", failed: "✗" };
 
+/** A command's exit code, from agy's rawOutput. */
+function exitCode(tool: ToolCallFields): number | undefined {
+  const code = (tool.rawOutput as any)?.exit_code ?? (tool.rawOutput as any)?.exitCode;
+  return typeof code === "number" ? code : undefined;
+}
+
+/** "+3 −1" for an edit, from its ACP diff items. */
+function editCounts(tool: ToolCallFields): string | undefined {
+  let added = 0;
+  let removed = 0;
+  let any = false;
+  for (const c of tool.content ?? []) {
+    if (c?.type !== "diff" || typeof c.newText !== "string") continue;
+    const d = fileDiff(c.path ?? "", typeof c.oldText === "string" ? c.oldText : undefined, c.newText);
+    if (!d) continue;
+    any = true;
+    added += d.added;
+    removed += d.removed;
+  }
+  return any ? counts(added, removed) : undefined;
+}
+
 export function toolLine(tool: ToolCallFields): string {
   const title = (tool.title ?? tool.kind ?? "tool").replace(/\s+/g, " ").trim();
-  const icon = TOOL_ICON[tool.status ?? ""] ?? "…";
+  const code = exitCode(tool);
+  const failed = tool.status === "failed" || (code !== undefined && code !== 0);
+  const icon = failed && tool.status === "completed" ? "✗" : (TOOL_ICON[tool.status ?? ""] ?? "…");
   const short = title.length > 160 ? `${title.slice(0, 157)}…` : title;
-  return `▸ ${short} ${icon}`;
+  const extra = [tool.status === "completed" ? editCounts(tool) : undefined, code ? `exit ${code}` : undefined].filter(Boolean).join(" · ");
+  return `▸ ${short} ${icon}${extra ? ` ${extra}` : ""}`;
 }
 
 function planText(entries: { content: string; status?: string }[]): string {
@@ -39,6 +65,8 @@ function planText(entries: { content: string; status?: string }[]): string {
 export class Translator {
   private current: { kind: "text" | "thinking"; index: number } | undefined;
   private readonly tools = new Map<string, ToolCallFields>();
+  /** agy's file edits in this turn, for the diff card. */
+  readonly diffs = new DiffSet();
   private readonly reported = new Set<string>();
   private plan: { content: string; status?: string }[] | undefined;
   private planShown = "";
@@ -85,6 +113,7 @@ export class Translator {
         }
         if ((merged.status === "completed" || merged.status === "failed") && !this.reported.has(merged.toolCallId)) {
           this.reported.add(merged.toolCallId);
+          this.diffs.add(merged);
           this.line(toolLine(merged));
         }
         this.sink.onToolStatus?.(this.running());

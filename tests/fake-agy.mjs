@@ -4,6 +4,8 @@
 //   "tool"        → a tool call that asks permission, then text with the outcome
 //   "slow"        → streams until session/cancel, then cancelled
 //   "wake"        → end_turn at once, then an update 200 ms later with no prompt open
+//   "edit"        → two edits of one file and a new file (ACP diff items), a failed command
+//   "dirs"        → the session's additionalDirectories and this process's pid
 //   anything else → echoes the prompt text
 // FAKE_AGY_AUTH=0 makes session/new fail with -32000.
 // FAKE_AGY_NO_AUTO=1: no OS sandbox, so no auto mode (as agy without its sandbox).
@@ -137,6 +139,19 @@ rl.on("line", async (line) => {
         update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ok ? "allowed" : "rejected" } });
         return send({ id: m.id, result: { stopReason: "end_turn" } });
       }
+      if (/^edit$/.test(text.trim())) {
+        const d = (id, path, oldText, newText) => {
+          update(sid, { sessionUpdate: "tool_call", toolCallId: id, title: `File ${path}`, kind: "edit", status: "in_progress" });
+          update(sid, { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed", content: [{ type: "diff", path, ...(oldText === undefined ? {} : { oldText }), newText }] });
+        };
+        d("e1", `${process.cwd()}/a.txt`, "one\ntwo\nthree\n", "one\n2\nthree\n");
+        d("e2", `${process.cwd()}/a.txt`, "one\n2\nthree\n", "one\n2\nthree\nfour\n");
+        d("e3", "/elsewhere/new.txt", undefined, "alpha\n");
+        update(sid, { sessionUpdate: "tool_call", toolCallId: "c1", title: "false", kind: "execute", status: "in_progress" });
+        update(sid, { sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed", rawOutput: { output: "", exit_code: 1 } });
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "edited" } });
+        return send({ id: m.id, result: { stopReason: "end_turn" } });
+      }
       if (/\bslow\b/.test(text)) {
         cancelled.delete(sid);
         for (let i = 0; i < 100 && !cancelled.has(sid); i++) {
@@ -217,7 +232,7 @@ rl.on("line", async (line) => {
         return send({ id: m.id, result: { stopReason: "end_turn" } });
       }
       if (/^dirs$/.test(text.trim())) {
-        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `dirs ${JSON.stringify(dirs.get(sid))}` } });
+        update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `dirs ${JSON.stringify(dirs.get(sid))} pid ${process.pid}` } });
         return send({ id: m.id, result: { stopReason: "end_turn" } });
       }
       if (/^subagent$/.test(text.trim())) {

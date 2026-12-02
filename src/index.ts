@@ -12,6 +12,7 @@ import { addChildDir, type Binding, launchFromEnv, Runtime, SESSION_ENTRY, STEER
 import { configPath, DIRS_ENTRY, projectConfigPath } from "./dirs.ts";
 import { nixRulesMissing, oldSandboxKeys, resolveCommand, sharedConfigPath } from "./sandbox.ts";
 import { registerRenderers, STEER_MESSAGE } from "./render.ts";
+import { DIFF_ENTRY } from "./diffs.ts";
 
 export default function antigravityExtension(pi: ExtensionAPI): void {
   const runtime = new Runtime();
@@ -157,6 +158,13 @@ export default function antigravityExtension(pi: ExtensionAPI): void {
     }
     runtime.gate.arm(event.text);
     return { action: "continue" };
+  });
+
+  // agy's file edits of the turn, as a display-only card below the reply.
+  pi.on("turn_end", () => {
+    const card = runtime.pendingDiff;
+    runtime.pendingDiff = undefined;
+    if (card) pi.appendEntry(DIFF_ENTRY, card);
   });
 
   pi.on("model_select", (e, ctx) => {

@@ -1,5 +1,7 @@
-// agy's own subagents in Pi, read-only:
-// - rows in agent-bridge's agent list (↓ on an empty prompt, /agents), sent
+// agy's own subagents in Pi, read-only and display only (no model sees them):
+// - a card in the transcript for each subagent, and a widget above the editor
+//   while subagents work (cards.ts);
+// - rows in agent-bridge's agent list, when it is present (↓ on an empty prompt, /agents), sent
 //   over the event bus as "agent-bridge:external" with source "agy";
 // - Enter on a row (or /agy-subagents) opens a viewer with the subagent's
 //   role, state, last reply, and recent steps from agy's records.
@@ -11,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inRexPane, openFloat } from "./rex.ts";
 import { brainDir, readTranscript, type Subagent, transcriptLines } from "./subagents.ts";
+import { refreshSubagentCards, registerCards, SUBAGENT_ENTRY, SUBAGENT_WIDGET, widgetComponent } from "./cards.ts";
 
 const VIEWER = fileURLToPath(new URL("../bin/agy-subagent-view.mjs", import.meta.url));
 
@@ -47,8 +50,33 @@ export function registerSubagentView(pi: ExtensionAPI, runtime: Runtime): () => 
   let ctxRef: any;
   const events = (pi as any).events;
 
+  registerCards(pi, (id) => runtime.subagents.list.find((s) => s.id === id));
+
+  // Subagents that have a card. Subagents from before this Pi process started
+  // get none (an old session, or one from before cards existed).
+  const carded = new Set<string>();
+  const since = Date.now() - 60_000;
+  let widgetOn = false;
+  const seed = (ctx: any) => {
+    for (const e of ctx?.sessionManager?.getEntries?.() ?? []) {
+      if (e?.type === "custom" && e.customType === SUBAGENT_ENTRY && typeof e.data?.id === "string") carded.add(e.data.id);
+    }
+  };
+
   runtime.onSubagents = (list) => {
     events?.emit?.("agent-bridge:external", { source: SOURCE, agents: rosterRows(list) });
+    for (const s of list) {
+      if (carded.has(s.id)) continue;
+      carded.add(s.id);
+      if (s.startedAt >= since) pi.appendEntry(SUBAGENT_ENTRY, { id: s.id, role: s.role });
+    }
+    refreshSubagentCards();
+    const ui = ctxRef?.hasUI ? ctxRef.ui : undefined;
+    const working = list.some((s) => s.status === "working");
+    if (ui && working !== widgetOn) {
+      widgetOn = working;
+      ui.setWidget(SUBAGENT_WIDGET, working ? (tui: any, theme: any) => widgetComponent(() => runtime.subagents.list, tui, theme) : undefined);
+    }
   };
 
   async function show(id: string) {
@@ -120,10 +148,12 @@ export function registerSubagentView(pi: ExtensionAPI, runtime: Runtime): () => 
 
   pi.on("session_start", (_e, ctx) => {
     ctxRef = ctx;
+    seed(ctx);
     runtime.subagents.kick(30_000);
   });
   pi.on("session_tree", (_e, ctx) => {
     ctxRef = ctx;
+    seed(ctx);
     runtime.subagents.refresh();
   });
 
@@ -145,5 +175,6 @@ export function registerSubagentView(pi: ExtensionAPI, runtime: Runtime): () => 
   return () => {
     off?.();
     runtime.onSubagents = undefined;
+    widgetOn = false;
   };
 }

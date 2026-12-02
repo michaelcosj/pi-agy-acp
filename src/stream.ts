@@ -186,6 +186,8 @@ export function streamAntigravity(runtime: Runtime, model: Model<any>, context: 
       for (const c of calls) c.answer(userAbort ? "cancelled" : runningText(c.name), userAbort);
       const cancelled = !toolUse && (result.stopReason === "cancelled" || userAbort);
       translator.finish(cancelled);
+      // Shown below the reply when Pi's turn ends (turn_end); during the stream Pi would put it above.
+      runtime.pendingDiff = translator.diffs.card(runtime.binding?.cwd ?? runtime.ctx?.cwd);
       if (toolUse) {
         for (const c of calls) {
           const block = { type: "toolCall" as const, id: c.id, name: c.name, arguments: c.args as any };

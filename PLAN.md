@@ -59,7 +59,7 @@ When the sandbox is unavailable and the setting is `"on"`, at the first turn of 
 ### Effect on this host
 After this change, your own setup has no sandbox until you apply the AppArmor fix. Today bwrap contains agy. I recommend that you apply the fix before you update, or choose "Continue without sandbox" with that risk known.
 
-## Part B: the rest (Part A is committed on `native-sandbox`)
+## Part B: the rest (Part A is committed on `native-sandbox`; Part B is on `shareable`)
 
 Out of scope: publishing (git install only), and an approval gate (Pi's
 permission extensions see only Pi's own `tool_call`s, not agy's ACP

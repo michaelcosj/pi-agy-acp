@@ -314,12 +314,33 @@ test("a child agent's folder joins the workspace at the next turn", async () => 
   const { runtime } = setup();
   runtime.gate.arm("dirs");
   const one = await run(runtime, [user("dirs")]);
-  assert.match(one.result.content.map((b: any) => b.text ?? "").join(""), /dirs \[\]/);
+  const t1 = one.result.content.map((b: any) => b.text ?? "").join("");
+  assert.match(t1, /dirs \[\]/);
   assert.ok(addChildDir(runtime, "/tmp/child-wt", process.cwd()));
   assert.ok(!addChildDir(runtime, path.join(process.cwd(), "sub"), process.cwd()));
   runtime.gate.arm("dirs");
   const two = await run(runtime, [user("dirs"), one.result, user("dirs")]);
-  assert.match(two.result.content.map((b: any) => b.text ?? "").join(""), /dirs \["\/tmp\/child-wt"\]/);
+  const t2 = two.result.content.map((b: any) => b.text ?? "").join("");
+  assert.match(t2, /dirs \["\/tmp\/child-wt"\]/);
+  runtime.stop();
+});
+
+test("edits: tool lines with counts and exit codes; one diff card per turn", async () => {
+  const { runtime, calls } = setup();
+  runtime.gate.arm("edit");
+  const { result } = await run(runtime, [user("edit")]);
+  const text = result.content.map((b: any) => b.text ?? "").join("");
+  assert.match(text, /▸ File .*a\.txt ✓ \+1 −1/);
+  assert.match(text, /▸ File \/elsewhere\/new\.txt ✓ \+1 −0/);
+  assert.match(text, /▸ false ✗ exit 1/);
+  // The card waits for Pi's turn_end, so it shows below the reply.
+  assert.ok(!calls.entries.some((e) => e.t === "agy-diff"));
+  const card = runtime.pendingDiff!;
+  assert.deepEqual(
+    card.files.map((f) => [f.path, f.added, f.removed, !!f.created]),
+    [["a.txt", 2, 1, false], ["/elsewhere/new.txt", 1, 0, true]],
+  );
+  assert.match(card.files[0].diff, /-2 two\n\+2 2/);
   runtime.stop();
 });
 
