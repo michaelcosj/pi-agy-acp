@@ -124,5 +124,14 @@ Facts that decide the design (checked in Pi 1.6.0 source):
 - macOS and Windows: not tested here; marked "untested" in the README.
 
 ## Order
-Part A: done. Part B: B1 → B2 (prototype the click first) → B3 → B4, one
-branch, conventional commits for each step.
+Part A: done. Part B: done on `shareable` (B1 docs, B2+B4 cards, B4 folder
+resume, B3 CI).
+
+## Results (Pi 1.7.0, agy 1.5.13, this host)
+- Diff card: below the reply; Ctrl+O and a click in fullscreen expand it.
+- Subagent card: above the reply when agy starts the subagent during the
+  turn (Pi puts entries above a streaming reply). Shows state and the reply.
+- Folder change: the running agy took the new list with session/resume
+  (same pid); a sandboxed command read the new folder.
+- Node 22.23 and 24.22: 58 tests pass. Windows CI does not fail the build
+  yet (POSIX paths in tests).
