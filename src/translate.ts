@@ -68,6 +68,8 @@ export class Translator {
   /** agy's file edits in this turn, for the diff card. */
   readonly diffs = new DiffSet();
   private readonly reported = new Set<string>();
+  /** The current text block ends with a tool line (prose after it needs a blank line). */
+  private afterTool = false;
   private plan: { content: string; status?: string }[] | undefined;
   private planShown = "";
 
@@ -89,8 +91,8 @@ export class Translator {
     switch (u.sessionUpdate) {
       case "agent_message_chunk": {
         const c = (u as any).content;
-        if (c?.type === "text" && c.text) this.append("text", c.text);
-        else if (c?.type === "image") this.append("text", "[image]\n");
+        if (c?.type === "text" && c.text) this.prose(c.text);
+        else if (c?.type === "image") this.prose("[image]\n");
         break;
       }
       case "agent_thought_chunk": {
@@ -161,10 +163,32 @@ export class Translator {
     this.sink.onToolStatus?.([]);
   }
 
+  /** The current text block's text, or undefined after thinking or at the start. */
+  private lastText(): string | undefined {
+    return this.current?.kind === "text" ? (this.output.content[this.current.index] as TextContent).text : undefined;
+  }
+
+  /** Newlines that end `last` with a blank line (Markdown paragraph break). */
+  private static breakAfter(last: string | undefined): string {
+    if (!last?.trim()) return "";
+    return last.endsWith("\n\n") ? "" : last.endsWith("\n") ? "\n" : "\n\n";
+  }
+
+  /** agy's reply text. A blank line separates it from tool lines before it. */
+  private prose(text: string) {
+    if (this.afterTool) {
+      this.afterTool = false;
+      text = Translator.breakAfter(this.lastText()) + text.replace(/^\n+/, "");
+    }
+    this.append("text", text);
+  }
+
+  /** A tool or plan line. Tool lines stay together; a blank line separates them from prose before. */
   private line(text: string) {
-    const last = this.current?.kind === "text" ? (this.output.content[this.current.index] as TextContent).text : undefined;
-    const prefix = last === undefined || last === "" || last.endsWith("\n") ? "" : "\n";
+    const last = this.lastText();
+    const prefix = this.afterTool ? (last === undefined || last.endsWith("\n") ? "" : "\n") : Translator.breakAfter(last);
     this.append("text", `${prefix}${text}\n`);
+    this.afterTool = true;
   }
 
   private append(kind: "text" | "thinking", delta: string) {
@@ -176,6 +200,7 @@ export class Translator {
         if (last.trim()) this.append("text", last.endsWith("\n") ? GAP.slice(1) : GAP);
       }
       this.close();
+      this.afterTool = false;
       const block: Block = kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "" };
       this.output.content.push(block);
       const index = this.output.content.length - 1;

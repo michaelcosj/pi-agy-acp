@@ -246,6 +246,23 @@ test("a blank line separates tool lines from the next thinking block", async () 
   assert.equal(t.text, "▸ File a ✓");
 });
 
+test("a blank line separates tool lines from agy's text, before and after", async () => {
+  const { Translator } = await import("../src/translate.ts");
+  const output: any = { content: [] };
+  const t = new Translator(output, undefined);
+  const say = (text: string) => t.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } } as any);
+  const tool = (id: string) => t.update({ sessionUpdate: "tool_call", toolCallId: id, title: `File ${id}`, status: "completed" } as any);
+  say("Reading.");
+  tool("a");
+  tool("b");
+  say("Done: ");
+  say("two files.");
+  tool("c");
+  say("\nEnd.");
+  t.finish();
+  assert.equal(t.text, "Reading.\n\n▸ File a ✓\n▸ File b ✓\n\nDone: two files.\n\n▸ File c ✓\n\nEnd.");
+});
+
 test("dirs: inside, too wide, covers, nested folders", async () => {
   const { Dirs, inside, tooWide, requestPaths, readAlways, addAlways } = await import("../src/dirs.ts");
   assert.ok(inside("/a/b/c", "/a/b") && inside("/a/b", "/a/b") && !inside("/a/bc", "/a/b"));
