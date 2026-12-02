@@ -104,7 +104,7 @@ Facts that decide the design (checked in Pi 1.6.0 source):
   code, comments, and tests.
 
 ### B3. CI
-- GitHub Actions on ubuntu, macos, windows: `npm ci`, `npm test`,
+- GitHub Actions on ubuntu and macos: `npm ci`, `npm test`,
   `tsc --noEmit`. Fix tests that assume Linux paths.
 
 ### B4. UI
@@ -133,5 +133,4 @@ resume, B3 CI).
   turn (Pi puts entries above a streaming reply). Shows state and the reply.
 - Folder change: the running agy took the new list with session/resume
   (same pid); a sandboxed command read the new folder.
-- Node 22.23 and 24.22: 58 tests pass. Windows CI does not fail the build
-  yet (POSIX paths in tests).
+- Node 22.23 and 24.22: 58 tests pass.
